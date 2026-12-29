@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="ru" data-palette="indigo-mint" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<script>
+try {
+  var savedTheme = localStorage.getItem('pixie-theme');
+  var theme = (savedTheme === 'dark' || savedTheme === 'light') ? savedTheme : 'light';
+  var palette = localStorage.getItem('pixie-palette') || 'indigo-mint';
+  if (palette === 'warm-editorial') palette = 'indigo-mint';
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset.palette = palette;
+  document.querySelector('meta[name="color-scheme"]').content = theme;
+} catch (e) {}
+</script>
+<title>Вход · Пикси Кабинет</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css?v=4.3.0">
+<style>
+  .code-entry-input {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 26px;
+    font-weight: 700;
+    letter-spacing: 6px;
+    text-align: center;
+    padding: 14px 16px;
+    width: 100%;
+  }
+</style>
+</head>
+<body class="login-body">
+  <main class="login-card">
+    <div class="login-brand">
+      <div class="login-brand-left">
+        <img src="assets/pixie/pixie_logo_base.png" alt="Пикси" class="login-logo">
+        <div>
+          <h1>Пикси <span class="brand-badge">AI</span></h1>
+          <p>Аналитика конкурентов для вашего салона</p>
+        </div>
+      </div>
+      <button type="button" id="loginThemeToggle" class="icon-pill-btn" style="background:rgba(255,255,255,0.08); border-color:rgba(255,255,255,0.14); color:#2CE5A7;" aria-label="Переключить тему" title="Переключить светлую/тёмную тему">
+        <svg id="loginThemeIco" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      </button>
+    </div>
+
+    <div class="login-body-inner">
+      <div id="loginError" class="alert-error" hidden></div>
+
+      <!-- 1. Variant 2A: 6-Digit One-Time Code from Telegram Bot (no login/phone required) -->
+      <section class="login-section">
+        <h2>Вход по коду из Telegram</h2>
+        <form id="botCodeForm" class="stack-sm">
+          <label class="field-label" for="botCodeInput">6-значный код из бота Пикси</label>
+          <input
+            id="botCodeInput"
+            class="code-entry-input"
+            type="text"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="24"
+            placeholder="000 000"
+            autofocus
+            required
+          >
+          <button type="submit" id="botCodeBtn" class="primary full-width">Войти в личный кабинет</button>
+        </form>
+      </section>
+
+      <!-- 2. Local Quick Entry into Real Salons from Pixie DB (dev mode only) -->
+      <section id="devLoginSection" class="login-section login-dev-section" hidden>
+        <div class="dev-head">
+          <strong>Быстрый вход в реальный салон</strong>
+          <span class="badge">База Пикси</span>
+        </div>
+        <div class="stack-sm" style="margin-top:8px;">
+          <select id="devSalonSelect"></select>
+          <button type="button" id="devLoginBtn" class="primary full-width">Войти в тестовый салон</button>
+        </div>
+      </section>
+    </div>
+  </main>
+
+<script>
+(() => {
+  const BASE = location.pathname.replace(/\/login(\.html)?$/, '').replace(/\/+$/, '');
+  const errEl = document.getElementById('loginError');
+  const codeForm = document.getElementById('botCodeForm');
+  const codeInput = document.getElementById('botCodeInput');
+  const codeBtn = document.getElementById('botCodeBtn');
+  const devSection = document.getElementById('devLoginSection');
+  const devSelect = document.getElementById('devSalonSelect');
+  const devBtn = document.getElementById('devLoginBtn');
+  const themeBtn = document.getElementById('loginThemeToggle');
+  const themeIco = document.getElementById('loginThemeIco');
+
+  const syncThemeIcon = () => {
+    const isDark = document.documentElement.dataset.theme === 'dark';
+    themeBtn.style.color = isDark ? '#F2B05E' : '#2CE5A7';
+    themeIco.innerHTML = isDark
+      ? '<circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="6.34"/>'
+      : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+  };
+  syncThemeIcon();
+
+  themeBtn.addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    document.querySelector('meta[name="color-scheme"]').content = next;
+    try { localStorage.setItem('pixie-theme', next); } catch (_) {}
+    syncThemeIcon();
+  });
+
+  const showError = (msg) => {
+    errEl.textContent = msg || '';
+    errEl.hidden = !msg;
+  };
+
+  if (location.search.includes('error=expired')) {
+    showError('Ссылка для входа устарела. Запросите новую ссылку или 6-значный код в Telegram-боте Пикси.');
+  }
+
+  // Format input as "123 456" and auto-submit on 6th digit
+  let submitting = false;
+  async function submitCode() {
+    const digits = codeInput.value.replace(/\D/g, '');
+    if (digits.length !== 6 || submitting) return;
+    submitting = true;
+    showError('');
+    codeBtn.disabled = true;
+    try {
+      const r = await fetch(BASE + '/api/cabinet/auth/code/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: digits })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showError(d.error || 'Неверный или истёкший код');
+        codeBtn.disabled = false;
+        submitting = false;
+        codeInput.select();
+        return;
+      }
+      location.href = BASE + '/';
+    } catch (ex) {
+      showError('Ошибка сети: ' + ex.message);
+      codeBtn.disabled = false;
+      submitting = false;
+    }
+  }
+
+  codeInput.addEventListener('input', () => {
+    const digits = codeInput.value.replace(/\D/g, '').slice(0, 6);
+    codeInput.value = digits.length > 3 ? (digits.slice(0, 3) + ' ' + digits.slice(3)) : digits;
+    if (digits.length === 6) {
+      void submitCode();
+    }
+  });
+
+  codeForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void submitCode();
+  });
+
+  async function init() {
+    try {
+      const r = await fetch(BASE + '/api/cabinet/auth/config');
+      if (!r.ok) return;
+      const cfg = await r.json();
+      if (cfg.devLoginEnabled && Array.isArray(cfg.showcaseSalons) && cfg.showcaseSalons.length) {
+        devSection.hidden = false;
+        devSelect.replaceChildren();
+        for (const s of cfg.showcaseSalons) {
+          const opt = document.createElement('option');
+          opt.value = String(s.companyId);
+          opt.textContent = `${s.name || ''} — ${s.address || s.city || ''} (конкурентов: ${s.competitorsCount ?? 0})`;
+          devSelect.appendChild(opt);
+        }
+      }
+    } catch (_) {}
+  }
+
+  devBtn.addEventListener('click', async () => {
+    showError('');
+    devBtn.disabled = true;
+    try {
+      const r = await fetch(BASE + '/api/cabinet/auth/dev-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ companyId: Number(devSelect.value) })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { showError(d.error || 'Не удалось войти'); devBtn.disabled = false; return; }
+      location.href = BASE + '/';
+    } catch (ex) {
+      showError('Ошибка сети: ' + ex.message);
+      devBtn.disabled = false;
+    }
+  });
+
+  void init();
+})();
+</script>
+</body>
+</html>

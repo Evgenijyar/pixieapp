@@ -1,0 +1,200 @@
+﻿<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<script>
+try {
+  var s = localStorage.getItem('pixie-theme');
+  if (s === 'light' || s === 'dark') document.querySelector('meta[name="color-scheme"]').content = s;
+} catch (e) {}
+</script>
+<title>Вход · Пикси Кабинет</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/legacy/style.css?v=legacy">
+</head>
+<body class="login-body">
+  <main class="login-card">
+    <div class="login-brand">
+      <img src="/assets/pixie/pixie_logo_base.png" alt="Пикси" class="login-logo">
+      <div>
+        <h1>Пикси <span class="brand-badge">Кабинет</span></h1>
+        <p class="muted">Аналитика конкурентов для вашего салона</p>
+      </div>
+    </div>
+
+    <div id="loginError" class="alert-error" hidden></div>
+
+    <!-- 1. Official Telegram Login (Widget + One-Time Code via Telegram Bot) -->
+    <section class="login-section">
+      <h2>Вход через Telegram</h2>
+      <p class="muted" style="font-size:13px; margin:0 0 12px;">
+        Основной способ входа — без паролей. Если вы открыли кабинет по ссылке из бота Пикси, авторизация произойдёт автоматически.
+      </p>
+
+      <div id="tgWidgetContainer" class="tg-widget-box" hidden></div>
+
+      <form id="tgCodeRequestForm" class="stack-sm">
+        <label class="field-label" for="tgUserRef">Ваш Telegram (@username) или телефон</label>
+        <div class="inline-row">
+          <input id="tgUserRef" type="text" placeholder="@salon_owner" autocomplete="username" required>
+          <button type="submit" id="tgRequestBtn" class="primary">Получить код</button>
+        </div>
+      </form>
+
+      <form id="tgCodeVerifyForm" class="stack-sm" hidden style="margin-top:12px;">
+        <div id="tgCodeHint" class="alert-info"></div>
+        <label class="field-label" for="tgCodeInput">6-значный код из Telegram</label>
+        <div class="inline-row">
+          <input id="tgCodeInput" type="text" inputmode="numeric" maxlength="6" placeholder="000000" required>
+          <button type="submit" id="tgVerifyBtn" class="primary">Войти</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- 2. Local Quick Entry into Real Salons from Pixie DB -->
+    <section id="devLoginSection" class="login-section login-dev-section" hidden>
+      <div class="dev-head">
+        <strong>Быстрый вход в реальный салон</strong>
+        <span class="badge">База Пикси</span>
+      </div>
+      <p class="muted" style="font-size:12.5px; margin:4px 0 10px;">
+        Выберите любой реальный салон из базы Краснодара для мгновенного тестирования личного кабинета с живыми данными:
+      </p>
+      <div class="stack-sm">
+        <select id="devSalonSelect"></select>
+        <button type="button" id="devLoginBtn" class="primary full-width">Войти в личный кабинет</button>
+      </div>
+    </section>
+  </main>
+
+<script>
+(() => {
+  const errEl = document.getElementById('loginError');
+  const tgReqForm = document.getElementById('tgCodeRequestForm');
+  const tgVerForm = document.getElementById('tgCodeVerifyForm');
+  const tgUserRef = document.getElementById('tgUserRef');
+  const tgCodeInput = document.getElementById('tgCodeInput');
+  const tgCodeHint = document.getElementById('tgCodeHint');
+  const devSection = document.getElementById('devLoginSection');
+  const devSelect = document.getElementById('devSalonSelect');
+  const devBtn = document.getElementById('devLoginBtn');
+  const widgetBox = document.getElementById('tgWidgetContainer');
+
+  const showError = (msg) => {
+    errEl.textContent = msg || '';
+    errEl.hidden = !msg;
+  };
+
+  if (location.search.includes('error=expired')) {
+    showError('Ссылка для входа устарела. Запросите новую в боте Пикси или войдите по коду.');
+  }
+
+  window.onTelegramAuth = async (user) => {
+    showError('');
+    try {
+      const r = await fetch('/api/cabinet/auth/telegram-widget', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(user)
+      });
+      const d = await r.json();
+      if (!r.ok) { showError(d.error || 'Ошибка входа через Telegram'); return; }
+      location.href = '/';
+    } catch (e) {
+      showError('Сетевая ошибка: ' + e.message);
+    }
+  };
+
+  async function init() {
+    try {
+      const r = await fetch('/api/cabinet/auth/config');
+      if (!r.ok) return;
+      const cfg = await r.json();
+      if (cfg.telegramWidgetEnabled && cfg.botUsername) {
+        widgetBox.hidden = false;
+        const sc = document.createElement('script');
+        sc.async = true;
+        sc.src = 'https://telegram.org/js/telegram-widget.js?22';
+        sc.setAttribute('data-telegram-login', cfg.botUsername);
+        sc.setAttribute('data-size', 'large');
+        sc.setAttribute('data-radius', '10');
+        sc.setAttribute('data-onauth', 'onTelegramAuth(user)');
+        sc.setAttribute('data-request-access', 'write');
+        widgetBox.appendChild(sc);
+      }
+      if (cfg.devLoginEnabled && Array.isArray(cfg.showcaseSalons) && cfg.showcaseSalons.length) {
+        devSection.hidden = false;
+        devSelect.innerHTML = cfg.showcaseSalons.map(s =>
+          `<option value="${s.companyId}">${s.name} — ${s.address || s.city} (конкурентов: ${s.competitorsCount})</option>`
+        ).join('');
+      }
+    } catch (_) {}
+  }
+
+  tgReqForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showError('');
+    try {
+      const cid = devSelect && devSelect.value ? Number(devSelect.value) : null;
+      const r = await fetch('/api/cabinet/auth/telegram-code/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userRef: tgUserRef.value.trim(), companyId: cid })
+      });
+      const d = await r.json();
+      if (!r.ok) { showError(d.error || 'Не удалось отправить код'); return; }
+      tgVerForm.hidden = false;
+      tgCodeHint.textContent = d.devCode
+        ? `Код сформирован (локальный режим): ${d.devCode}. Введите его ниже.`
+        : 'Код отправлен в чат с ботом Пикси в Telegram. Введите его ниже.';
+      if (d.devCode) tgCodeInput.value = d.devCode;
+      tgCodeInput.focus();
+    } catch (ex) {
+      showError('Ошибка сети: ' + ex.message);
+    }
+  });
+
+  tgVerForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showError('');
+    try {
+      const r = await fetch('/api/cabinet/auth/telegram-code/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userRef: tgUserRef.value.trim(), code: tgCodeInput.value.trim() })
+      });
+      const d = await r.json();
+      if (!r.ok) { showError(d.error || 'Неверный код'); return; }
+      location.href = '/';
+    } catch (ex) {
+      showError('Ошибка сети: ' + ex.message);
+    }
+  });
+
+  devBtn.addEventListener('click', async () => {
+    showError('');
+    devBtn.disabled = true;
+    try {
+      const r = await fetch('/api/cabinet/auth/dev-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ companyId: Number(devSelect.value) })
+      });
+      const d = await r.json();
+      if (!r.ok) { showError(d.error || 'Не удалось войти'); devBtn.disabled = false; return; }
+      location.href = '/';
+    } catch (ex) {
+      showError('Ошибка сети: ' + ex.message);
+      devBtn.disabled = false;
+    }
+  });
+
+  void init();
+})();
+</script>
+</body>
+</html>

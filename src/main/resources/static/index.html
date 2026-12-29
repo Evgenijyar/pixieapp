@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="ru" data-palette="indigo-mint" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<script>
+try {
+  var savedTheme = localStorage.getItem('pixie-theme');
+  var theme = (savedTheme === 'dark' || savedTheme === 'light') ? savedTheme : 'light';
+  var palette = localStorage.getItem('pixie-palette') || 'indigo-mint';
+  if (palette === 'warm-editorial') palette = 'indigo-mint';
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset.palette = palette;
+  document.querySelector('meta[name="color-scheme"]').content = theme;
+  if (localStorage.getItem('pixie-sidebar-collapsed') === '1') {
+    document.documentElement.classList.add('sb-collapsed');
+  }
+} catch (e) {}
+</script>
+<title>Пикси · Личный кабинет</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css?v=4.3.0">
+</head>
+<body>
+<div id="sbBackdrop" class="sb-backdrop" aria-hidden="true"></div>
+<div id="sbRailTooltip" class="sb-rail-tooltip" role="tooltip" aria-hidden="true"></div>
+
+<div class="app-shell">
+  <!-- Floating Inset Command Dock Sidebar (Deep Midnight Indigo) -->
+  <aside id="sidebar" class="sidebar" aria-label="Навигация кабинета">
+    <div class="sb-brand">
+      <div class="sb-brand-left">
+        <img src="assets/pixie/pixie_logo_base.png" alt="Пикси" class="sb-logo">
+        <div class="sb-brand-title">Пикси <span class="brand-badge">AI</span></div>
+      </div>
+      <button type="button" id="sbCollapseBtn" class="sb-collapse-btn" aria-label="Свернуть боковую панель" aria-expanded="true" title="Свернуть панель (Ctrl+B)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+      </button>
+      <button type="button" id="sbCloseBtn" class="sb-close-mobile" aria-label="Закрыть меню">✕</button>
+    </div>
+
+    <div class="sb-salon-box">
+      <div class="sb-salon-full">
+        <div class="sb-salon-label">Ваш салон</div>
+        <div id="sbSalonName" class="sb-salon-name">Загрузка…</div>
+        <select id="sbSalonSwitcher" hidden aria-label="Переключить салон"></select>
+      </div>
+      <button type="button" id="sbSalonMiniBtn" class="sb-salon-mini" data-rail-tip="Ваш салон" aria-label="Раскрыть панель для выбора салона">
+        <span id="sbSalonMiniChar">П</span>
+      </button>
+    </div>
+
+    <nav id="sbNav" class="sb-nav" aria-label="Разделы кабинета">
+      <div id="sbActivePill" class="sb-active-pill" aria-hidden="true"></div>
+
+      <div class="sb-section">
+        <div class="sb-group">Обзор</div>
+        <button type="button" class="nav-item active" data-section="summary" data-rail-tip="Сводка">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Сводка</span>
+        </button>
+        <button type="button" class="nav-item" data-section="load" data-rail-tip="Загрузка салонов">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="17" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <span>Загрузка салонов</span>
+        </button>
+        <button type="button" class="nav-item" data-section="reports" data-rail-tip="Отчёты">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+          <span>Отчёты</span>
+        </button>
+      </div>
+
+      <div class="sb-section">
+        <div class="sb-group">Аналитика</div>
+        <button type="button" class="nav-item" data-section="competitors" data-rail-tip="Конкуренты">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/></svg>
+          <span>Конкуренты</span>
+        </button>
+        <button type="button" class="nav-item" data-section="pricing" data-rail-tip="Цены и услуги">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/></svg>
+          <span>Цены и услуги</span>
+        </button>
+        <button type="button" class="nav-item" data-section="team" data-rail-tip="Мастера">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>Мастера</span>
+        </button>
+        <button type="button" class="nav-item" data-section="reviews" data-rail-tip="Отзывы">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+          <span>Отзывы</span>
+        </button>
+      </div>
+
+      <div class="sb-section">
+        <div class="sb-group">Подписка и сервис</div>
+        <button type="button" class="nav-item" data-section="tariffs" data-rail-tip="Тариф и оплата">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+          <span>Тариф и оплата</span>
+        </button>
+        <button type="button" class="nav-item" data-section="addons" data-rail-tip="Дополнительные опции">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+          <span>Дополнительные опции</span>
+        </button>
+        <button type="button" class="nav-item" data-section="history" data-rail-tip="История операций">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+          <span>История операций</span>
+        </button>
+        <button type="button" class="nav-item" data-section="notifications" data-rail-tip="Уведомления">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span>Уведомления</span>
+        </button>
+      </div>
+
+      <div class="sb-section">
+        <div class="sb-group">Помощь</div>
+        <button type="button" class="nav-item" data-section="faq" data-rail-tip="Частые вопросы">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span>Частые вопросы</span>
+        </button>
+        <button type="button" class="nav-item" data-section="videos" data-rail-tip="Видео-инструкции">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          <span>Видео-инструкции</span>
+        </button>
+        <a href="https://t.me/lowanger" target="_blank" rel="noopener noreferrer" class="nav-item nav-link-ext" data-rail-tip="Написать в поддержку">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+          <span>Написать в поддержку</span>
+        </a>
+      </div>
+    </nav>
+
+    <div class="sb-footer">
+      <div id="sbTariffCard" class="sb-tariff-card" role="button" tabindex="0" data-rail-tip="Тариф и оплата" title="Перейти к тарифу и оплате">
+        <img id="sbTariffMascot" src="assets/pixie/pixie_tier2_assistant.png" alt="Пикси">
+        <div class="sb-tariff-meta">
+          <div id="sbTariffName" class="t-name">Тариф «Ритм»</div>
+          <div id="sbTariffSub" class="t-sub">До 5 конкурентов</div>
+        </div>
+      </div>
+
+      <button type="button" id="themeToggleBtn" class="theme-switch" role="switch" aria-checked="false" data-rail-tip="Переключить тему" aria-label="Переключить тему оформления" title="Светлая / Deep Indigo Night">
+        <span class="theme-switch-thumb" aria-hidden="true"></span>
+        <span class="theme-switch-opt" data-mode="light">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="6.34"/></svg>
+          <span>Светлая</span>
+        </span>
+        <span class="theme-switch-opt" data-mode="dark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span>Тёмная</span>
+        </span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main Workspace (Independent Vertical Scroll) -->
+  <div id="mainScroll" class="main-col">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" id="mobileMenuBtn" class="icon-pill-btn mobile-menu-btn" aria-label="Открыть меню">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+        <h1 id="pageTitle" class="topbar-title">Сводка</h1>
+      </div>
+      <div class="topbar-actions">
+        <span class="test-mode-pill" title="В тестовом режиме сервис бесплатный до 1 февраля 2027 года">
+          <span class="mint-dot-wrap" aria-hidden="true"><span class="mint-dot-ring"></span><span class="mint-dot-core"></span></span>
+          Тестовый режим · бесплатно до 01.02.2027
+        </span>
+        <button type="button" id="topNotifBtn" class="icon-pill-btn" title="Уведомления" aria-label="Перейти к уведомлениям">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span class="mint-dot-wrap notif-mint-dot" aria-hidden="true"><span class="mint-dot-ring"></span><span class="mint-dot-core"></span></span>
+        </button>
+        <div class="user-pill">
+          <span id="userAvatarDot" class="user-avatar-dot" aria-hidden="true">П</span>
+          <span id="userBadge">Telegram</span>
+        </div>
+        <button type="button" id="logoutBtn" class="sm">Выйти</button>
+      </div>
+    </header>
+
+    <main id="mainContent" class="content">
+      <div class="bento-hero-grid">
+        <div class="skeleton-block" style="height:190px;"></div>
+        <div class="skeleton-block" style="height:190px;"></div>
+      </div>
+      <div class="kpi-row-3">
+        <div class="skeleton-block" style="height:112px;"></div>
+        <div class="skeleton-block" style="height:112px;"></div>
+        <div class="skeleton-block" style="height:112px;"></div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- Competitor Search / Replace Modal -->
+<dialog id="compModal" class="modal" closedby="any">
+  <div class="modal-head">
+    <h3 id="compModalTitle">Выбрать конкурента</h3>
+    <button type="button" class="sm" id="compModalClose" aria-label="Закрыть">✕</button>
+  </div>
+  <div class="modal-body">
+    <input type="search" id="compSearchInput" placeholder="Поиск любого профильного салона по городу (от 2 символов)…">
+    <div id="compSearchResults" class="stack-sm"></div>
+    <div class="field-label" style="margin-top:6px;">Рекомендованные ближайшие конкуренты</div>
+    <div id="compRecommendedList" class="stack-sm"></div>
+  </div>
+</dialog>
+
+<!-- Add / Edit Service Comparison Row Modal -->
+<dialog id="serviceRowModal" class="modal modal-wide" closedby="any">
+  <div class="modal-head">
+    <h3 id="serviceRowModalTitle">Добавить услугу в сравнение</h3>
+    <button type="button" class="sm" id="serviceRowModalClose" aria-label="Закрыть">✕</button>
+  </div>
+  <div class="modal-body">
+    <p class="muted" style="margin:0; font-size:13px;">
+      Выберите услугу вашего салона и укажите соответствующие услуги у отслеживаемых конкурентов. Если у конкурента такой услуги нет — оставьте «Нет аналогичной услуги».
+    </p>
+    <div id="serviceRowPairs" class="pair-grid"></div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" id="serviceRowCancelBtn">Отмена</button>
+    <button type="button" id="serviceRowSaveBtn" class="primary">Добавить</button>
+  </div>
+</dialog>
+
+<!-- Payment / Tariff / Addon Confirmation Modal (with dynamic option pickers) -->
+<dialog id="payModal" class="modal" closedby="any">
+  <div class="modal-head">
+    <h3 id="payModalTitle">Подключение</h3>
+    <button type="button" class="sm" id="payModalClose" aria-label="Закрыть">✕</button>
+  </div>
+  <div class="modal-body">
+    <div id="payModalSummary" class="alert-info"></div>
+    <div id="payModalOptions" class="stack-sm"></div>
+    <div class="test-mode-notice">
+      Сервис работает в тестовом режиме — <strong>бесплатно до 1 февраля 2027 года</strong>. Оплата раз в месяц, автопродление включено; отключить можно в любой момент в 1 клик.
+    </div>
+    <p id="payModalNote" class="muted" style="margin:0; font-size:12.5px;">
+      После подтверждения тариф или опция активируются сразу.
+    </p>
+  </div>
+  <div class="modal-foot">
+    <button type="button" id="payCancelBtn">Отмена</button>
+    <button type="button" id="payConfirmBtn" class="primary">Подключить</button>
+  </div>
+</dialog>
+
+<!-- Generic Confirm / Info Modal -->
+<dialog id="confirmModal" class="modal" closedby="any">
+  <div class="modal-head">
+    <h3 id="confirmModalTitle">Подтверждение</h3>
+    <button type="button" class="sm" id="confirmModalClose" aria-label="Закрыть">✕</button>
+  </div>
+  <div class="modal-body">
+    <div id="confirmModalBody"></div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" id="confirmCancelBtn">Отмена</button>
+    <button type="button" id="confirmOkBtn" class="primary">Подтвердить</button>
+  </div>
+</dialog>
+
+<div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+
+<script src="cabinet.js?v=4.3.0"></script>
+</body>
+</html>
