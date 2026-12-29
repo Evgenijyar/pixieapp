@@ -242,6 +242,7 @@ try {
 
   let activeTab = 'qr';
   let qrState = null; // { qrToken, pollSecret, expiresAt }
+  let qrLoadSeq = 0;
   let qrPollTimer = null;
   let qrCountdownTimer = null;
 
@@ -305,6 +306,7 @@ try {
   tabBtns.forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
   async function loadQr() {
+    const seq = ++qrLoadSeq;
     stopQrTimers();
     qrState = null;
     qrRefreshBtn.hidden = true;
@@ -314,28 +316,36 @@ try {
     try {
       const r = await fetch(BASE + '/api/cabinet/auth/qr/create', { method: 'POST' });
       const d = await r.json().catch(() => ({}));
+      if (seq !== qrLoadSeq) return;
       if (!r.ok || !d.qrToken || !d.qrSvg) {
         qrFrame.innerHTML = '<span class="qr-status">Не удалось загрузить QR</span>';
         qrStatus.textContent = d.error || 'Попробуйте обновить';
         qrRefreshBtn.hidden = false;
         return;
       }
-      // Safely parse SVG from trusted server response
-      const parser = new DOMParser();
-      const svgDoc = parser.parseFromString(d.qrSvg, 'image/svg+xml');
-      const svgEl = svgDoc.documentElement;
-      if (svgEl && svgEl.tagName.toLowerCase() === 'svg') {
-        qrFrame.replaceChildren(document.importNode(svgEl, true));
+      // Render QR SVG as an isolated <img> data URI (never injects live SVG DOM)
+      const img = document.createElement('img');
+      img.alt = 'QR-код для входа через Telegram';
+      img.style.width = '100%';
+      img.style.height = '100%';
+      img.style.display = 'block';
+      img.style.borderRadius = '8px';
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(String(d.qrSvg));
+      qrFrame.replaceChildren(img);
+      if (typeof d.deepLink === 'string' && d.deepLink.startsWith('https://t.me/')) {
+        qrDeepLinkBtn.href = d.deepLink;
+        qrDeepLinkBtn.hidden = false;
       }
-      qrDeepLinkBtn.href = d.deepLink;
-      qrDeepLinkBtn.hidden = false;
       qrState = {
         qrToken: d.qrToken,
         pollSecret: d.pollSecret,
         expiresAt: Date.now() + (Number(d.expiresInSeconds || 300) * 1000)
       };
-      startQrPolling();
+      if (activeTab === 'qr') {
+        startQrPolling();
+      }
     } catch (ex) {
+      if (seq !== qrLoadSeq) return;
       qrFrame.innerHTML = '<span class="qr-status">Ошибка сети</span>';
       qrStatus.textContent = ex.message;
       qrRefreshBtn.hidden = false;
@@ -351,6 +361,7 @@ try {
       if (left <= 0) {
         stopQrTimers();
         qrStatus.textContent = 'QR-код истёк';
+        qrDeepLinkBtn.hidden = true;
         qrRefreshBtn.hidden = false;
         return;
       }
@@ -381,6 +392,7 @@ try {
         if (d.status === 'EXPIRED') {
           stopQrTimers();
           qrStatus.textContent = 'QR-код истёк';
+          qrDeepLinkBtn.hidden = true;
           qrRefreshBtn.hidden = false;
         }
       } catch (_) {
@@ -481,6 +493,12 @@ try {
           botGetCodeLink.href = `https://t.me/${encodeURIComponent(clean)}?start=cab_login`;
           botGetCodeLink.textContent = `Получить код в @${clean}`;
           qrDeepLinkBtn.textContent = `Открыть @${clean}`;
+        }
+        if (cfg.telegramRefLoginEnabled === false) {
+          const refTabBtn = tabBtns.find(b => b.dataset.tab === 'ref');
+          if (refTabBtn) refTabBtn.hidden = true;
+          const tabsBar = document.querySelector('.auth-tabs');
+          if (tabsBar) tabsBar.style.gridTemplateColumns = 'repeat(2, 1fr)';
         }
         if (cfg.devLoginEnabled && Array.isArray(cfg.showcaseSalons) && cfg.showcaseSalons.length) {
           devSection.hidden = false;

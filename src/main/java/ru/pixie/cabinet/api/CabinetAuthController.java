@@ -213,6 +213,11 @@ public class CabinetAuthController {
         if (req == null || req.qrToken() == null || req.pollSecret() == null) {
             return ResponseEntity.badRequest().body(Map.of("status", "EXPIRED"));
         }
+        try {
+            sessionService.enforceQrPollRateLimit(CabinetJwtFilter.resolveClientIp(request));
+        } catch (CabinetSessionService.RateLimitExceededException ex) {
+            return ResponseEntity.status(429).body(Map.of("status", "PENDING", "error", ex.getMessage()));
+        }
         CabinetSessionService.QrPollResult res = sessionService.pollQrChallenge(req.qrToken(), req.pollSecret());
         if ("AUTHENTICATED".equals(res.status()) && res.principal() != null) {
             issueSessionCookies(request, response, res.principal());
@@ -223,7 +228,7 @@ public class CabinetAuthController {
 
     /**
      * Option 3: Requests a 6-digit login code delivered into the user's Telegram bot by @username or phone.
-     * Rate-limited and non-enumerating (always returns a uniform 200 response).
+     * Rate-limited per IP + per userId cooldown, async delivery to eliminate timing-oracle enumeration.
      */
     @PostMapping("/api/cabinet/auth/telegram-ref/request")
     public ResponseEntity<?> requestCodeByTelegramRef(
@@ -239,38 +244,47 @@ public class CabinetAuthController {
             return ResponseEntity.status(429).body(Map.of("error", ex.getMessage()));
         }
 
-        Optional<CabinetSessionService.PrincipalWithChat> found = sessionService.findPrincipalByTelegramRef(req.userRef());
-        if (found.isPresent() && !lineflowBaseUrl.isBlank() && !lineflowWebhookSecret.isBlank()) {
-            CabinetSessionService.PrincipalWithChat hit = found.get();
-            try {
-                CabinetSessionService.IssuedBotCode issued = sessionService.issueBotLoginCode(
-                        hit.principal().userId(), hit.principal().workspaceId(), hit.telegramChatId());
-                String magicToken = sessionService.createMagicLinkToken(
-                        hit.principal().userId(), hit.principal().workspaceId());
-                String magicUrl = publicCabinetBaseUrl + "/auth/magic?token=" + magicToken;
+        if (!lineflowBaseUrl.isBlank() && !lineflowWebhookSecret.isBlank()) {
+            String rawRef = req.userRef().trim();
+            Thread.startVirtualThread(() -> {
+                try {
+                    Optional<CabinetSessionService.PrincipalWithChat> found = sessionService.findPrincipalByTelegramRef(rawRef);
+                    if (found.isEmpty()) return;
+                    CabinetSessionService.PrincipalWithChat hit = found.get();
+                    if (!sessionService.tryAcquireUserRefCooldown(hit.principal().userId())) {
+                        return;
+                    }
+                    CabinetSessionService.IssuedBotCode issued = sessionService.issueBotLoginCode(
+                            hit.principal().userId(), hit.principal().workspaceId(), hit.telegramChatId());
+                    String magicToken = sessionService.createMagicLinkToken(
+                            hit.principal().userId(), hit.principal().workspaceId());
+                    String magicUrl = publicCabinetBaseUrl + "/auth/magic?token=" + magicToken;
 
-                Map<String, Object> payload = new LinkedHashMap<>();
-                payload.put("telegramChatId", hit.telegramChatId());
-                payload.put("formattedCode", issued.formattedCode());
-                payload.put("expiresInMinutes", issued.expiresInMinutes());
-                payload.put("magicLinkUrl", magicUrl);
-                payload.put("salonName", issued.salonName());
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("telegramChatId", hit.telegramChatId());
+                    payload.put("formattedCode", issued.formattedCode());
+                    payload.put("expiresInMinutes", issued.expiresInMinutes());
+                    payload.put("magicLinkUrl", magicUrl);
+                    payload.put("salonName", issued.salonName());
 
-                HttpRequest httpReq = HttpRequest.newBuilder()
-                        .uri(URI.create(lineflowBaseUrl + "/api/webhooks/pixie-miniapp/send-login-code"))
-                        .timeout(Duration.ofSeconds(8))
-                        .header("Content-Type", "application/json")
-                        .header("X-Webhook-Secret", lineflowWebhookSecret)
-                        .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(payload)))
-                        .build();
-                HttpResponse<String> resp = httpClient.send(httpReq, HttpResponse.BodyHandlers.ofString());
-                if (resp.statusCode() >= 400) {
-                    log.warn("LineFlow send-login-code returned HTTP {} for workspace={}",
-                            resp.statusCode(), hit.principal().workspaceId());
+                    HttpRequest httpReq = HttpRequest.newBuilder()
+                            .uri(URI.create(lineflowBaseUrl + "/api/webhooks/pixie-miniapp/send-login-code"))
+                            .timeout(Duration.ofSeconds(8))
+                            .header("Content-Type", "application/json")
+                            .header("X-Webhook-Secret", lineflowWebhookSecret)
+                            .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(payload)))
+                            .build();
+                    HttpResponse<String> resp = httpClient.send(httpReq, HttpResponse.BodyHandlers.ofString());
+                    if (resp.statusCode() >= 400) {
+                        log.warn("LineFlow send-login-code returned HTTP {} for workspace={}",
+                                resp.statusCode(), hit.principal().workspaceId());
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (Exception ex) {
+                    log.warn("Failed to deliver Telegram login code via LineFlow: {}", ex.getMessage());
                 }
-            } catch (Exception ex) {
-                log.warn("Failed to deliver Telegram login code via LineFlow: {}", ex.getMessage());
-            }
+            });
         }
 
         return ResponseEntity.ok(Map.of(

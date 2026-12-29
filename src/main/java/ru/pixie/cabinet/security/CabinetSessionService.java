@@ -106,7 +106,9 @@ public class CabinetSessionService {
     private final SecureRandom random = new SecureRandom();
     private final ConcurrentHashMap<String, Deque<Instant>> verifyAttemptsByIp = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Deque<Instant>> qrCreateByIp = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Deque<Instant>> qrPollByIp = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Deque<Instant>> refRequestByIp = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Instant> refCooldownByUserId = new ConcurrentHashMap<>();
     private final Deque<Instant> globalVerifyAttempts = new ArrayDeque<>();
 
     public CabinetSessionService(
@@ -568,7 +570,7 @@ public class CabinetSessionService {
                        COALESCE(NULLIF(u.full_name, ''), NULLIF(w.name, ''), NULLIF(u.telegram_username, ''), 'Владелец') AS dname,
                        COALESCE(u.telegram_username, '') AS tgu
                 FROM hit h
-                JOIN saas.workspaces w ON w.id = h.workspace_id
+                JOIN saas.workspaces w ON w.id = h.workspace_id AND w.company_id IS NOT NULL
                 JOIN saas.users u ON u.id = h.user_id AND u.is_active = TRUE
                 """, (rs, i) -> new CabinetPrincipal(
                 rs.getLong("uid"), rs.getLong("wid"), rs.getLong("cid"),
@@ -595,6 +597,29 @@ public class CabinetSessionService {
     // 5. Lookup existing active user by Telegram @username or Phone
     // =========================================================================
 
+    public void enforceQrPollRateLimit(String clientIp) {
+        String ipKey = (clientIp == null || clientIp.isBlank()) ? "unknown" : clientIp.trim();
+        enforceSlidingBucketLimit(qrPollByIp, ipKey, 60, Duration.ofMinutes(1),
+                "Слишком частые запросы проверки QR-кода.");
+    }
+
+    public boolean tryAcquireUserRefCooldown(long userId) {
+        Instant now = Instant.now();
+        Instant cutoff = now.minusSeconds(60);
+        boolean[] allowed = { false };
+        refCooldownByUserId.compute(userId, (k, prev) -> {
+            if (prev == null || prev.isBefore(cutoff)) {
+                allowed[0] = true;
+                return now;
+            }
+            return prev;
+        });
+        if (refCooldownByUserId.size() > 10_000) {
+            refCooldownByUserId.entrySet().removeIf(e -> e.getValue().isBefore(cutoff));
+        }
+        return allowed[0];
+    }
+
     public void enforceRefRequestRateLimit(String clientIp) {
         String ipKey = (clientIp == null || clientIp.isBlank()) ? "unknown" : clientIp.trim();
         enforceSlidingBucketLimit(refRequestByIp, ipKey, REF_REQUEST_LIMIT_PER_IP, SECONDARY_LIMIT_WINDOW,
@@ -608,9 +633,9 @@ public class CabinetSessionService {
         boolean looksLikePhone = digits.length() >= 10 && digits.length() <= 15 && !trimmed.startsWith("@");
 
         if (looksLikePhone) {
-            String normPhone = digits.length() == 11 && digits.startsWith("8")
-                    ? ("7" + digits.substring(1))
-                    : (digits.length() == 10 ? ("7" + digits) : digits);
+            String last10 = digits.length() >= 10 ? digits.substring(digits.length() - 10) : digits;
+            String v7 = "7" + last10;
+            String v8 = "8" + last10;
             List<PrincipalWithChat> rows = jdbc.query("""
                     SELECT u.id AS uid,
                            w.id AS wid,
@@ -619,17 +644,17 @@ public class CabinetSessionService {
                            COALESCE(u.telegram_username, '') AS tgu,
                            u.telegram_chat_id AS tg_chat
                     FROM saas.users u
-                    JOIN saas.workspaces w ON w.owner_user_id = u.id
+                    JOIN saas.workspaces w ON w.owner_user_id = u.id AND w.company_id IS NOT NULL
                     WHERE u.is_active = TRUE
                       AND u.telegram_chat_id IS NOT NULL
-                      AND regexp_replace(COALESCE(u.phone, ''), '[^0-9]', '', 'g') IN (?, ?)
+                      AND regexp_replace(COALESCE(u.phone, ''), '[^0-9]', '', 'g') IN (?, ?, ?, ?)
                     ORDER BY w.updated_at DESC, w.id DESC
                     LIMIT 1
                     """, (rs, i) -> new PrincipalWithChat(
                     new CabinetPrincipal(rs.getLong("uid"), rs.getLong("wid"), rs.getLong("cid"),
                             rs.getString("dname"), rs.getString("tgu")),
                     rs.getLong("tg_chat")
-            ), normPhone, digits);
+            ), v7, v8, last10, digits);
             return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
         }
 
@@ -643,7 +668,7 @@ public class CabinetSessionService {
                        COALESCE(u.telegram_username, '') AS tgu,
                        u.telegram_chat_id AS tg_chat
                 FROM saas.users u
-                JOIN saas.workspaces w ON w.owner_user_id = u.id
+                JOIN saas.workspaces w ON w.owner_user_id = u.id AND w.company_id IS NOT NULL
                 WHERE u.is_active = TRUE
                   AND u.telegram_chat_id IS NOT NULL
                   AND LOWER(TRIM(LEADING '@' FROM COALESCE(u.telegram_username, ''))) = ?

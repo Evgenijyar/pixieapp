@@ -31,11 +31,11 @@ public class CabinetInternalAuthController {
     public CabinetInternalAuthController(
             CabinetSessionService sessionService,
             @Value("${pixie.integration.api-key:}") String internalApiKey,
-            @Value("${pixie.cabinet.public-url:http://127.0.0.1:8082}") String publicCabinetBaseUrl
+            @Value("${pixie.cabinet.public-url:http://127.0.0.1:8082/app}") String publicCabinetBaseUrl
     ) {
         this.sessionService = sessionService;
         this.internalApiKey = internalApiKey == null ? "" : internalApiKey.trim();
-        this.publicCabinetBaseUrl = (publicCabinetBaseUrl == null ? "http://127.0.0.1:8082" : publicCabinetBaseUrl.trim())
+        this.publicCabinetBaseUrl = (publicCabinetBaseUrl == null ? "http://127.0.0.1:8082/app" : publicCabinetBaseUrl.trim())
                 .replaceAll("/+$", "");
     }
 
