@@ -51,11 +51,18 @@ public class CabinetJwtFilter extends OncePerRequestFilter {
                 || uri.startsWith("/assets/")
                 || uri.startsWith("/legacy/style.css")
                 || uri.startsWith("/legacy/cabinet.js")
-                || uri.equals("/api/cabinet/auth/logout")
                 || uri.equals("/api/cabinet/auth/config")
-                || uri.equals("/api/cabinet/auth/code/verify")
-                || uri.equals("/auth/magic")
                 || uri.startsWith("/api/cabinet/internal/auth/");
+    }
+
+    private static boolean isAnonymousAuthEndpoint(String relPath) {
+        if (relPath == null) return false;
+        return relPath.equals("/api/cabinet/auth/logout")
+                || relPath.equals("/api/cabinet/auth/code/verify")
+                || relPath.equals("/api/cabinet/auth/qr/create")
+                || relPath.equals("/api/cabinet/auth/qr/poll")
+                || relPath.equals("/api/cabinet/auth/telegram-ref/request")
+                || relPath.equals("/auth/magic");
     }
 
     public static String relativePath(HttpServletRequest request) {
@@ -80,11 +87,17 @@ public class CabinetJwtFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain filterChain
     ) throws ServletException, IOException {
-        // Defense-in-depth CSRF check for cookie-authenticated mutations when browser sends Origin
+        // Defense-in-depth CSRF check for ALL browser mutations (including /auth/magic, logout, qr, code verify)
         if (isMutatingMethod(request.getMethod()) && isCrossOriginBrowserRequest(request)) {
             response.setStatus(HttpServletResponse.SC_FORBIDDEN);
             response.setContentType("application/json;charset=UTF-8");
             response.getWriter().write("{\"error\":\"Недопустимый источник запроса (Origin mismatch)\"}");
+            return;
+        }
+
+        // Skip DB refresh lookup on unauthenticated login/logout endpoints AFTER Origin CSRF check passes
+        if (isAnonymousAuthEndpoint(relativePath(request))) {
+            filterChain.doFilter(request, response);
             return;
         }
 

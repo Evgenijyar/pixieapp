@@ -49,4 +49,31 @@ class CabinetSessionServiceTest {
         assertEquals("Safari · macOS",
                 CabinetSessionService.deriveDeviceLabel("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15"));
     }
+
+    @Test
+    void generatesValidQrSvgAndVerifiesServerBoundPollSecret() {
+        CabinetJwtService jwt = new CabinetJwtService("0123456789abcdef0123456789abcdef", 72);
+        String svg = CabinetSessionService.renderQrSvg("https://t.me/pixie_smartbot?start=qr_sampleToken1234567890");
+        assertTrue(svg.startsWith("<svg "));
+        assertTrue(svg.contains("</svg>"));
+        assertTrue(svg.contains("<path "));
+
+        String pollSecret = jwt.hmacUrlSafe("qrpoll:sampleToken1234567890");
+        assertTrue(jwt.verifyHmacUrlSafe("qrpoll:sampleToken1234567890", pollSecret));
+        assertFalse(jwt.verifyHmacUrlSafe("qrpoll:differentToken", pollSecret));
+        assertFalse(jwt.verifyHmacUrlSafe("qrpoll:sampleToken1234567890", "tampered"));
+
+        CabinetSessionService svc = new CabinetSessionService(null, jwt, 60, 30);
+        // Tampered pollSecret must immediately return EXPIRED without touching DB
+        var pollRes = svc.pollQrChallenge("sampleToken1234567890", "tampered");
+        assertEquals("EXPIRED", pollRes.status());
+        assertNull(pollRes.principal());
+
+        // Ref-request rate limit blocks after 5 attempts per IP
+        for (int i = 0; i < 5; i++) {
+            svc.enforceRefRequestRateLimit("198.51.100.77");
+        }
+        assertThrows(CabinetSessionService.RateLimitExceededException.class,
+                () -> svc.enforceRefRequestRateLimit("198.51.100.77"));
+    }
 }

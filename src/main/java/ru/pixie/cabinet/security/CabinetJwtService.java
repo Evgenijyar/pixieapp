@@ -139,6 +139,26 @@ public class CabinetJwtService {
         return ttlSeconds;
     }
 
+    /**
+     * Derives a server-bound URL-safe HMAC-SHA256 MAC (used to bind QR polling secrets to the originating browser).
+     */
+    public String hmacUrlSafe(String data) {
+        try {
+            return base64Url(hmacSha256(secretBytes, data.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to compute HMAC", e);
+        }
+    }
+
+    public boolean verifyHmacUrlSafe(String data, String providedMac) {
+        if (data == null || providedMac == null || providedMac.isBlank()) return false;
+        String expected = hmacUrlSafe(data);
+        return MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.US_ASCII),
+                providedMac.trim().getBytes(StandardCharsets.US_ASCII)
+        );
+    }
+
     private static byte[] hmacSha256(byte[] key, byte[] data) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(key, "HmacSHA256"));

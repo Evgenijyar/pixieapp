@@ -22,6 +22,7 @@ import java.util.Optional;
 public class CabinetInternalAuthController {
 
     public record IssueAuthReq(Long telegramChatId, Long workspaceId, Long companyId) {}
+    public record ApproveQrReq(String token, Long telegramChatId) {}
 
     private final CabinetSessionService sessionService;
     private final String internalApiKey;
@@ -100,6 +101,37 @@ public class CabinetInternalAuthController {
                 "expiresInMinutes", CabinetSessionService.MAGIC_LINK_TTL_MINUTES,
                 "workspaceId", p.workspaceId()
         ));
+    }
+
+    /**
+     * Approves a desktop QR login challenge after the user opens {@code /start qr_<token>} in Telegram bot.
+     */
+    @PostMapping("/qr/approve")
+    public ResponseEntity<?> approveQrLogin(
+            @RequestHeader(value = "X-Pixie-Api-Key", required = false) String apiKey,
+            @RequestHeader(value = "X-Pixie-Internal-Key", required = false) String internalHdr,
+            @RequestHeader(value = "X-Api-Key", required = false) String fallbackKey,
+            @RequestBody(required = false) ApproveQrReq req
+    ) {
+        ResponseEntity<?> authErr = checkApiKey(apiKey, internalHdr, fallbackKey);
+        if (authErr != null) return authErr;
+        if (req == null || req.token() == null || req.token().isBlank() || req.telegramChatId() == null || req.telegramChatId() <= 0) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Требуются token и telegramChatId"));
+        }
+        CabinetSessionService.QrApproveResult res = sessionService.approveQrChallenge(req.token(), req.telegramChatId());
+        return switch (res.status()) {
+            case APPROVED -> ResponseEntity.ok(Map.of(
+                    "ok", true,
+                    "salonName", res.salonName() != null ? res.salonName() : "",
+                    "workspaceId", res.workspaceId()
+            ));
+            case NO_CABINET -> ResponseEntity.status(404).body(Map.of(
+                    "error", "Личный кабинет для этого Telegram-аккаунта ещё не создан. Сначала завершите настройку в Mini App."
+            ));
+            case EXPIRED -> ResponseEntity.status(410).body(Map.of(
+                    "error", "QR-код уже устарел или использован. Обновите страницу входа на компьютере."
+            ));
+        };
     }
 
     private ResponseEntity<?> checkApiKey(String primary, String internalHdr, String fallback) {

@@ -17,8 +17,13 @@ import ru.pixie.cabinet.security.CabinetSessionService;
 import ru.pixie.cabinet.service.WorkspaceProvisionService;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.*;
+import tools.jackson.databind.ObjectMapper;
 
 @RestController
 public class CabinetAuthController {
@@ -27,6 +32,8 @@ public class CabinetAuthController {
 
     public record DevLoginRequest(Long companyId) {}
     public record StandaloneCodeVerifyRequest(String code) {}
+    public record QrPollRequest(String qrToken, String pollSecret) {}
+    public record TelegramRefRequest(String userRef) {}
     public record CodeRequest(String userRef, Long companyId) {}
     public record CodeVerifyRequest(String userRef, String code) {}
 
@@ -37,6 +44,11 @@ public class CabinetAuthController {
     private final boolean devLoginEnabled;
     private final String botToken;
     private final String botUsername;
+    private final String publicCabinetBaseUrl;
+    private final String lineflowBaseUrl;
+    private final String lineflowWebhookSecret;
+    private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final ObjectMapper mapper = new ObjectMapper();
 
     public CabinetAuthController(
             WorkspaceProvisionService provisionService,
@@ -45,7 +57,10 @@ public class CabinetAuthController {
             @Value("${pixie.auth.cookie-secure:false}") boolean cookieSecure,
             @Value("${pixie.auth.dev-login-enabled:true}") boolean devLoginEnabled,
             @Value("${pixie.telegram.bot-token:}") String botToken,
-            @Value("${pixie.telegram.bot-username:pixie_assistant_bot}") String botUsername
+            @Value("${pixie.telegram.bot-username:pixie_smartbot}") String botUsername,
+            @Value("${pixie.cabinet.public-url:http://127.0.0.1:8082/app}") String publicCabinetBaseUrl,
+            @Value("${pixie.lineflow.base-url:http://127.0.0.1:8090}") String lineflowBaseUrl,
+            @Value("${pixie.lineflow.webhook-secret:}") String lineflowWebhookSecret
     ) {
         this.provisionService = provisionService;
         this.jwtService = jwtService;
@@ -53,7 +68,10 @@ public class CabinetAuthController {
         this.cookieSecure = cookieSecure;
         this.devLoginEnabled = devLoginEnabled;
         this.botToken = botToken;
-        this.botUsername = botUsername;
+        this.botUsername = botUsername == null ? "pixie_smartbot" : botUsername.trim().replaceFirst("^@+", "");
+        this.publicCabinetBaseUrl = (publicCabinetBaseUrl == null ? "" : publicCabinetBaseUrl.trim()).replaceAll("/+$", "");
+        this.lineflowBaseUrl = (lineflowBaseUrl == null ? "" : lineflowBaseUrl.trim()).replaceAll("/+$", "");
+        this.lineflowWebhookSecret = lineflowWebhookSecret == null ? "" : lineflowWebhookSecret.trim();
     }
 
     @GetMapping("/api/cabinet/auth/config")
@@ -61,7 +79,9 @@ public class CabinetAuthController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("botUsername", botUsername);
         out.put("telegramWidgetEnabled", false);
+        out.put("qrLoginEnabled", true);
         out.put("botCodeLoginEnabled", true);
+        out.put("telegramRefLoginEnabled", !lineflowBaseUrl.isBlank() && !lineflowWebhookSecret.isBlank());
         out.put("devLoginEnabled", devLoginEnabled);
         out.put("showcaseSalons", devLoginEnabled ? provisionService.listShowcaseSalons() : List.of());
         return out;
@@ -154,6 +174,110 @@ public class CabinetAuthController {
         } catch (CabinetSessionService.RateLimitExceededException ex) {
             return ResponseEntity.status(429).body(Map.of("error", ex.getMessage()));
         }
+    }
+
+    /**
+     * Option 1: Creates a 5-minute QR login challenge for zero-typing desktop login via Telegram bot.
+     */
+    @PostMapping("/api/cabinet/auth/qr/create")
+    public ResponseEntity<?> createQrChallenge(HttpServletRequest request) {
+        try {
+            CabinetSessionService.QrChallenge qr = sessionService.createQrChallenge(
+                    botUsername,
+                    request.getHeader("User-Agent"),
+                    CabinetJwtFilter.resolveClientIp(request)
+            );
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("qrToken", qr.qrToken());
+            out.put("pollSecret", qr.pollSecret());
+            out.put("deepLink", qr.deepLink());
+            out.put("qrSvg", qr.qrSvg());
+            out.put("expiresInSeconds", qr.expiresInSeconds());
+            return ResponseEntity.ok(out);
+        } catch (CabinetSessionService.RateLimitExceededException ex) {
+            return ResponseEntity.status(429).body(Map.of("error", ex.getMessage()));
+        }
+    }
+
+    /**
+     * Option 1: Polls QR challenge status; once approved by the user's Telegram bot,
+     * atomically consumes the challenge and establishes a 60-day sliding session.
+     */
+    @PostMapping("/api/cabinet/auth/qr/poll")
+    public ResponseEntity<?> pollQrChallenge(
+            @RequestBody(required = false) QrPollRequest req,
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) {
+        if (req == null || req.qrToken() == null || req.pollSecret() == null) {
+            return ResponseEntity.badRequest().body(Map.of("status", "EXPIRED"));
+        }
+        CabinetSessionService.QrPollResult res = sessionService.pollQrChallenge(req.qrToken(), req.pollSecret());
+        if ("AUTHENTICATED".equals(res.status()) && res.principal() != null) {
+            issueSessionCookies(request, response, res.principal());
+            return ResponseEntity.ok(Map.of("status", "AUTHENTICATED", "principal", res.principal()));
+        }
+        return ResponseEntity.ok(Map.of("status", res.status()));
+    }
+
+    /**
+     * Option 3: Requests a 6-digit login code delivered into the user's Telegram bot by @username or phone.
+     * Rate-limited and non-enumerating (always returns a uniform 200 response).
+     */
+    @PostMapping("/api/cabinet/auth/telegram-ref/request")
+    public ResponseEntity<?> requestCodeByTelegramRef(
+            @RequestBody(required = false) TelegramRefRequest req,
+            HttpServletRequest request
+    ) {
+        if (req == null || req.userRef() == null || req.userRef().trim().length() < 3) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Введите @username Telegram или номер телефона"));
+        }
+        try {
+            sessionService.enforceRefRequestRateLimit(CabinetJwtFilter.resolveClientIp(request));
+        } catch (CabinetSessionService.RateLimitExceededException ex) {
+            return ResponseEntity.status(429).body(Map.of("error", ex.getMessage()));
+        }
+
+        Optional<CabinetSessionService.PrincipalWithChat> found = sessionService.findPrincipalByTelegramRef(req.userRef());
+        if (found.isPresent() && !lineflowBaseUrl.isBlank() && !lineflowWebhookSecret.isBlank()) {
+            CabinetSessionService.PrincipalWithChat hit = found.get();
+            try {
+                CabinetSessionService.IssuedBotCode issued = sessionService.issueBotLoginCode(
+                        hit.principal().userId(), hit.principal().workspaceId(), hit.telegramChatId());
+                String magicToken = sessionService.createMagicLinkToken(
+                        hit.principal().userId(), hit.principal().workspaceId());
+                String magicUrl = publicCabinetBaseUrl + "/auth/magic?token=" + magicToken;
+
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("telegramChatId", hit.telegramChatId());
+                payload.put("formattedCode", issued.formattedCode());
+                payload.put("expiresInMinutes", issued.expiresInMinutes());
+                payload.put("magicLinkUrl", magicUrl);
+                payload.put("salonName", issued.salonName());
+
+                HttpRequest httpReq = HttpRequest.newBuilder()
+                        .uri(URI.create(lineflowBaseUrl + "/api/webhooks/pixie-miniapp/send-login-code"))
+                        .timeout(Duration.ofSeconds(8))
+                        .header("Content-Type", "application/json")
+                        .header("X-Webhook-Secret", lineflowWebhookSecret)
+                        .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(payload)))
+                        .build();
+                HttpResponse<String> resp = httpClient.send(httpReq, HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() >= 400) {
+                    log.warn("LineFlow send-login-code returned HTTP {} for workspace={}",
+                            resp.statusCode(), hit.principal().workspaceId());
+                }
+            } catch (Exception ex) {
+                log.warn("Failed to deliver Telegram login code via LineFlow: {}", ex.getMessage());
+            }
+        }
+
+        return ResponseEntity.ok(Map.of(
+                "ok", true,
+                "botUsername", botUsername,
+                "message", "Если этот Telegram или телефон привязан к кабинету, бот @" + botUsername + " отправил 6-значный код."
+        ));
     }
 
     /**

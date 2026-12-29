@@ -1,5 +1,10 @@
 package ru.pixie.cabinet.security;
 
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.EncodeHintType;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -29,10 +34,14 @@ public class CabinetSessionService {
 
     public static final int CODE_TTL_MINUTES = 10;
     public static final int MAGIC_LINK_TTL_MINUTES = 15;
+    public static final int QR_TTL_SECONDS = 300;
     private static final int RATE_LIMIT_MAX_ATTEMPTS_PER_IP = 10;
     private static final Duration RATE_LIMIT_IP_WINDOW = Duration.ofMinutes(5);
     private static final int RATE_LIMIT_MAX_ATTEMPTS_GLOBAL = 60;
     private static final Duration RATE_LIMIT_GLOBAL_WINDOW = Duration.ofMinutes(1);
+    private static final int QR_CREATE_LIMIT_PER_IP = 20;
+    private static final int REF_REQUEST_LIMIT_PER_IP = 5;
+    private static final Duration SECONDARY_LIMIT_WINDOW = Duration.ofMinutes(15);
 
     private static final Set<String> TRIVIAL_CODES = Set.of(
             "000000", "111111", "222222", "333333", "444444",
@@ -64,12 +73,40 @@ public class CabinetSessionService {
             String salonName
     ) {}
 
+    public record QrChallenge(
+            String qrToken,
+            String pollSecret,
+            String deepLink,
+            String qrSvg,
+            int expiresInSeconds
+    ) {}
+
+    public enum QrApproveStatus { APPROVED, NO_CABINET, EXPIRED }
+
+    public record QrApproveResult(
+            QrApproveStatus status,
+            String salonName,
+            Long workspaceId
+    ) {}
+
+    public record QrPollResult(
+            String status, // PENDING | AUTHENTICATED | EXPIRED
+            CabinetPrincipal principal
+    ) {}
+
+    public record PrincipalWithChat(
+            CabinetPrincipal principal,
+            long telegramChatId
+    ) {}
+
     private final JdbcTemplate jdbc;
     private final CabinetJwtService jwtService;
     private final long sessionDays;
     private final long accessTtlSeconds;
     private final SecureRandom random = new SecureRandom();
     private final ConcurrentHashMap<String, Deque<Instant>> verifyAttemptsByIp = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Deque<Instant>> qrCreateByIp = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Deque<Instant>> refRequestByIp = new ConcurrentHashMap<>();
     private final Deque<Instant> globalVerifyAttempts = new ArrayDeque<>();
 
     public CabinetSessionService(
@@ -428,6 +465,254 @@ public class CabinetSessionService {
                 rs.getString("dname"), rs.getString("tgu")
         ), args.toArray());
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+
+    // =========================================================================
+    // 4. QR Code Auto-Login (Desktop PC <-> Phone Telegram Bot)
+    // =========================================================================
+
+    public QrChallenge createQrChallenge(String botUsername, String userAgent, String clientIp) {
+        String ipKey = (clientIp == null || clientIp.isBlank()) ? "unknown" : clientIp.trim();
+        enforceSlidingBucketLimit(qrCreateByIp, ipKey, QR_CREATE_LIMIT_PER_IP, SECONDARY_LIMIT_WINDOW,
+                "Слишком много запросов QR-кода. Подождите несколько минут.");
+
+        String cleanBot = (botUsername == null || botUsername.isBlank())
+                ? "pixie_smartbot"
+                : botUsername.trim().replaceFirst("^@+", "");
+        String qrToken = randomUrlToken(24); // 32 chars -> "qr_" + qrToken = 35 chars (within Telegram 64-char /start limit)
+        String tokenHash = sha256Hex("qr:" + qrToken);
+        String pollSecret = jwtService.hmacUrlSafe("qrpoll:" + qrToken);
+        String deepLink = "https://t.me/" + cleanBot + "?start=qr_" + qrToken;
+        String qrSvg = renderQrSvg(deepLink);
+        Timestamp expiresAt = Timestamp.from(Instant.now().plusSeconds(QR_TTL_SECONDS));
+
+        jdbc.update("""
+                INSERT INTO saas.cabinet_auth_challenges (
+                    challenge_token, mode, status, device_label, ip_hint, expires_at
+                ) VALUES (?, 'QR_LOGIN', 'PENDING', ?, ?, ?)
+                """, tokenHash, deriveDeviceLabel(userAgent), truncate(ipKey, 60), expiresAt);
+
+        return new QrChallenge(qrToken, pollSecret, deepLink, qrSvg, QR_TTL_SECONDS);
+    }
+
+    /**
+     * Called internally by LineFlow when a verified Telegram user opens {@code /start qr_<token>}.
+     */
+    @Transactional
+    public QrApproveResult approveQrChallenge(String qrToken, long telegramChatId) {
+        if (qrToken == null || qrToken.isBlank() || telegramChatId <= 0) {
+            return new QrApproveResult(QrApproveStatus.EXPIRED, null, null);
+        }
+        Optional<CabinetPrincipal> opt = findExistingPrincipal(telegramChatId, null, null);
+        if (opt.isEmpty()) {
+            return new QrApproveResult(QrApproveStatus.NO_CABINET, null, null);
+        }
+        CabinetPrincipal p = opt.get();
+        String tokenHash = sha256Hex("qr:" + qrToken.trim());
+
+        int updated = jdbc.update("""
+                UPDATE saas.cabinet_auth_challenges
+                SET status = 'APPROVED',
+                    user_id = ?,
+                    workspace_id = ?,
+                    telegram_chat_id = ?,
+                    approved_at = clock_timestamp()
+                WHERE challenge_token = ?
+                  AND mode = 'QR_LOGIN'
+                  AND status = 'PENDING'
+                  AND expires_at > clock_timestamp()
+                """, p.userId(), p.workspaceId(), telegramChatId, tokenHash);
+
+        if (updated == 0) {
+            return new QrApproveResult(QrApproveStatus.EXPIRED, null, null);
+        }
+        String salonName = jdbc.query(
+                "SELECT COALESCE(NULLIF(w.name, ''), c.name, 'Салон #' || w.company_id) FROM saas.workspaces w LEFT JOIN app.platform_companies c ON c.id = w.company_id WHERE w.id = ?",
+                rs -> rs.next() ? rs.getString(1) : p.displayName(),
+                p.workspaceId()
+        );
+        return new QrApproveResult(QrApproveStatus.APPROVED, salonName, p.workspaceId());
+    }
+
+    /**
+     * Polled by the desktop browser that generated the QR code. Requires matching server-bound {@code pollSecret}
+     * so intercepting the QR image alone cannot hijack the session.
+     */
+    @Transactional
+    public QrPollResult pollQrChallenge(String qrToken, String pollSecret) {
+        if (qrToken == null || qrToken.isBlank() || pollSecret == null || pollSecret.isBlank()) {
+            return new QrPollResult("EXPIRED", null);
+        }
+        String cleanToken = qrToken.trim();
+        if (!jwtService.verifyHmacUrlSafe("qrpoll:" + cleanToken, pollSecret)) {
+            return new QrPollResult("EXPIRED", null);
+        }
+        String tokenHash = sha256Hex("qr:" + cleanToken);
+
+        List<CabinetPrincipal> consumed = jdbc.query("""
+                WITH hit AS (
+                    UPDATE saas.cabinet_auth_challenges c
+                    SET status = 'CONSUMED',
+                        consumed_at = clock_timestamp()
+                    WHERE c.challenge_token = ?
+                      AND c.mode = 'QR_LOGIN'
+                      AND c.status = 'APPROVED'
+                      AND c.expires_at > clock_timestamp()
+                      AND c.user_id IS NOT NULL
+                      AND c.workspace_id IS NOT NULL
+                    RETURNING c.user_id, c.workspace_id
+                )
+                SELECT h.user_id AS uid,
+                       h.workspace_id AS wid,
+                       w.company_id AS cid,
+                       COALESCE(NULLIF(u.full_name, ''), NULLIF(w.name, ''), NULLIF(u.telegram_username, ''), 'Владелец') AS dname,
+                       COALESCE(u.telegram_username, '') AS tgu
+                FROM hit h
+                JOIN saas.workspaces w ON w.id = h.workspace_id
+                JOIN saas.users u ON u.id = h.user_id AND u.is_active = TRUE
+                """, (rs, i) -> new CabinetPrincipal(
+                rs.getLong("uid"), rs.getLong("wid"), rs.getLong("cid"),
+                rs.getString("dname"), rs.getString("tgu")
+        ), tokenHash);
+
+        if (!consumed.isEmpty()) {
+            return new QrPollResult("AUTHENTICATED", consumed.get(0));
+        }
+
+        List<String> states = jdbc.query("""
+                SELECT CASE WHEN expires_at <= clock_timestamp() THEN 'EXPIRED' ELSE status END AS st
+                FROM saas.cabinet_auth_challenges
+                WHERE challenge_token = ? AND mode = 'QR_LOGIN'
+                LIMIT 1
+                """, (rs, i) -> rs.getString("st"), tokenHash);
+        if (states.isEmpty() || !"PENDING".equals(states.get(0))) {
+            return new QrPollResult("EXPIRED", null);
+        }
+        return new QrPollResult("PENDING", null);
+    }
+
+    // =========================================================================
+    // 5. Lookup existing active user by Telegram @username or Phone
+    // =========================================================================
+
+    public void enforceRefRequestRateLimit(String clientIp) {
+        String ipKey = (clientIp == null || clientIp.isBlank()) ? "unknown" : clientIp.trim();
+        enforceSlidingBucketLimit(refRequestByIp, ipKey, REF_REQUEST_LIMIT_PER_IP, SECONDARY_LIMIT_WINDOW,
+                "Слишком много запросов кода. Подождите 15 минут.");
+    }
+
+    public Optional<PrincipalWithChat> findPrincipalByTelegramRef(String rawRef) {
+        if (rawRef == null || rawRef.isBlank()) return Optional.empty();
+        String trimmed = rawRef.trim();
+        String digits = trimmed.replaceAll("\\D", "");
+        boolean looksLikePhone = digits.length() >= 10 && digits.length() <= 15 && !trimmed.startsWith("@");
+
+        if (looksLikePhone) {
+            String normPhone = digits.length() == 11 && digits.startsWith("8")
+                    ? ("7" + digits.substring(1))
+                    : (digits.length() == 10 ? ("7" + digits) : digits);
+            List<PrincipalWithChat> rows = jdbc.query("""
+                    SELECT u.id AS uid,
+                           w.id AS wid,
+                           w.company_id AS cid,
+                           COALESCE(NULLIF(u.full_name, ''), NULLIF(w.name, ''), NULLIF(u.telegram_username, ''), 'Владелец') AS dname,
+                           COALESCE(u.telegram_username, '') AS tgu,
+                           u.telegram_chat_id AS tg_chat
+                    FROM saas.users u
+                    JOIN saas.workspaces w ON w.owner_user_id = u.id
+                    WHERE u.is_active = TRUE
+                      AND u.telegram_chat_id IS NOT NULL
+                      AND regexp_replace(COALESCE(u.phone, ''), '[^0-9]', '', 'g') IN (?, ?)
+                    ORDER BY w.updated_at DESC, w.id DESC
+                    LIMIT 1
+                    """, (rs, i) -> new PrincipalWithChat(
+                    new CabinetPrincipal(rs.getLong("uid"), rs.getLong("wid"), rs.getLong("cid"),
+                            rs.getString("dname"), rs.getString("tgu")),
+                    rs.getLong("tg_chat")
+            ), normPhone, digits);
+            return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+        }
+
+        String normUser = trimmed.replaceFirst("^@+", "").toLowerCase(Locale.ROOT);
+        if (normUser.isBlank() || normUser.length() > 64) return Optional.empty();
+        List<PrincipalWithChat> rows = jdbc.query("""
+                SELECT u.id AS uid,
+                       w.id AS wid,
+                       w.company_id AS cid,
+                       COALESCE(NULLIF(u.full_name, ''), NULLIF(w.name, ''), NULLIF(u.telegram_username, ''), 'Владелец') AS dname,
+                       COALESCE(u.telegram_username, '') AS tgu,
+                       u.telegram_chat_id AS tg_chat
+                FROM saas.users u
+                JOIN saas.workspaces w ON w.owner_user_id = u.id
+                WHERE u.is_active = TRUE
+                  AND u.telegram_chat_id IS NOT NULL
+                  AND LOWER(TRIM(LEADING '@' FROM COALESCE(u.telegram_username, ''))) = ?
+                ORDER BY w.updated_at DESC, w.id DESC
+                LIMIT 1
+                """, (rs, i) -> new PrincipalWithChat(
+                new CabinetPrincipal(rs.getLong("uid"), rs.getLong("wid"), rs.getLong("cid"),
+                        rs.getString("dname"), rs.getString("tgu")),
+                rs.getLong("tg_chat")
+        ), normUser);
+        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+
+    public static String renderQrSvg(String content) {
+        try {
+            Map<EncodeHintType, Object> hints = Map.of(
+                    EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M,
+                    EncodeHintType.MARGIN, 2,
+                    EncodeHintType.CHARACTER_SET, "UTF-8"
+            );
+            BitMatrix matrix = new QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 0, 0, hints);
+            int w = matrix.getWidth();
+            int h = matrix.getHeight();
+            StringBuilder path = new StringBuilder(w * h);
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    if (matrix.get(x, y)) {
+                        path.append('M').append(x).append(',').append(y).append("h1v1h-1z");
+                    }
+                }
+            }
+            return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + w + " " + h
+                    + "\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"QR-код для входа через Telegram\">"
+                    + "<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>"
+                    + "<path fill=\"#0f172a\" d=\"" + path + "\"/>"
+                    + "</svg>";
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to generate QR SVG", e);
+        }
+    }
+
+    private void enforceSlidingBucketLimit(
+            ConcurrentHashMap<String, Deque<Instant>> store,
+            String ipKey,
+            int maxAttempts,
+            Duration window,
+            String errorMsg
+    ) {
+        Instant now = Instant.now();
+        Instant cutoff = now.minus(window);
+        Deque<Instant> bucket = store.computeIfAbsent(ipKey, k -> new ArrayDeque<>());
+        synchronized (bucket) {
+            while (!bucket.isEmpty() && bucket.peekFirst().isBefore(cutoff)) {
+                bucket.pollFirst();
+            }
+            if (bucket.size() >= maxAttempts) {
+                throw new RateLimitExceededException(errorMsg);
+            }
+            bucket.addLast(now);
+        }
+        if (store.size() > 10_000) {
+            store.entrySet().removeIf(entry -> {
+                Deque<Instant> q = entry.getValue();
+                synchronized (q) {
+                    while (!q.isEmpty() && q.peekFirst().isBefore(cutoff)) q.pollFirst();
+                    return q.isEmpty();
+                }
+            });
+        }
     }
 
     // =========================================================================
