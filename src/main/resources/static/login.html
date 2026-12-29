@@ -144,7 +144,7 @@ try {
       <div class="auth-tabs" role="tablist" aria-label="Способ входа">
         <button type="button" class="auth-tab active" role="tab" aria-selected="true" data-tab="qr">QR-код</button>
         <button type="button" class="auth-tab" role="tab" aria-selected="false" data-tab="code">Код из бота</button>
-        <button type="button" class="auth-tab" role="tab" aria-selected="false" data-tab="ref">@TG / телефон</button>
+        <button type="button" class="auth-tab" role="tab" aria-selected="false" data-tab="ref">По @Telegram</button>
       </div>
 
       <!-- Tab 1: QR-Code Auto-Login -->
@@ -181,13 +181,13 @@ try {
       <!-- Tab 3: Login by Telegram @username or Phone -->
       <section id="paneRef" class="login-section" hidden>
         <form id="tgRefForm" class="stack-sm">
-          <label class="field-label" for="tgRefInput">Telegram @username или номер телефона</label>
+          <label class="field-label" for="tgRefInput">Ваш @username в Telegram</label>
           <input
             id="tgRefInput"
             class="ref-input"
             type="text"
             autocomplete="username"
-            placeholder="@username или +7 999 000-00-00"
+            placeholder="@username"
             required
           >
           <button type="submit" id="tgRefBtn" class="primary full-width">Отправить код в Telegram</button>

@@ -1,5 +1,6 @@
 package ru.pixie.cabinet.api;
 
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -8,6 +9,7 @@ import org.springframework.web.bind.annotation.*;
 import ru.pixie.cabinet.security.CabinetPrincipal;
 import ru.pixie.cabinet.service.CabinetAnalyticsService;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
@@ -133,9 +135,10 @@ public class CabinetApiController {
         }
         String fileName = String.valueOf(rec.get("fileName"));
         byte[] bytes = (byte[]) rec.get("bytes");
+        ContentDisposition cd = ContentDisposition.attachment().filename(fileName, StandardCharsets.UTF_8).build();
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_PDF)
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + fileName + "\"")
+                .header(HttpHeaders.CONTENT_DISPOSITION, cd.toString())
                 .body(bytes);
     }
 
@@ -229,9 +232,10 @@ public class CabinetApiController {
         }
         String fileName = String.valueOf(rec.get("fileName"));
         byte[] bytes = (byte[]) rec.get("bytes");
+        ContentDisposition cd = ContentDisposition.inline().filename(fileName, StandardCharsets.UTF_8).build();
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_PDF)
-                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + fileName + "\"")
+                .header(HttpHeaders.CONTENT_DISPOSITION, cd.toString())
                 .body(bytes);
     }
 
