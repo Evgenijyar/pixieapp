@@ -4,12 +4,16 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import ru.pixie.cabinet.model.TariffCatalog;
 
 import java.net.URI;
@@ -151,6 +155,47 @@ public class CabinetAnalyticsService {
 
     private volatile Boolean hasOwnServiceIdCol;
     private volatile Boolean hasNotifTimezoneCol;
+    private volatile Boolean hasV31MatchingSchema;
+
+    private boolean supportsV31Matching() {
+        if (Boolean.TRUE.equals(hasV31MatchingSchema)) return true;
+        boolean ok = hasColumn("workspaces", "rematch_needed") && hasColumn("anchor_pairs", "match_source");
+        if (ok) hasV31MatchingSchema = true;
+        return ok;
+    }
+
+    private void markRematchNeededInTx(long workspaceId) {
+        if (supportsV31Matching()) {
+            jdbc.update("UPDATE saas.workspaces SET rematch_needed = true, updated_at = clock_timestamp() WHERE id = ?", workspaceId);
+        }
+    }
+
+    private boolean ensureWorkspaceMatchesFresh(long workspaceId, List<Long> activeCompIds) {
+        if (!supportsV31Matching()) return true;
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                SELECT rematch_needed, rematched_at, COALESCE(matched_competitors_sig, '') AS sig
+                FROM saas.workspaces WHERE id = ?
+                """, workspaceId);
+        if (rows.isEmpty()) return true;
+        Map<String, Object> r = rows.get(0);
+        String curSig = activeCompIds == null ? "" : activeCompIds.stream()
+                .filter(id -> id != null && id > 0)
+                .distinct()
+                .sorted()
+                .map(String::valueOf)
+                .collect(java.util.stream.Collectors.joining(","));
+        boolean stale = Boolean.TRUE.equals(r.get("rematch_needed"))
+                || r.get("rematched_at") == null
+                || !curSig.equals(String.valueOf(r.get("sig")));
+        if (!stale) return true;
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                && !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+            log.warn("Skipped synchronous PixieCore rematch inside active write transaction for workspace={}", workspaceId);
+            return false;
+        }
+        if (matchingClient == null) return false;
+        return matchingClient.requestRematch(workspaceId, false);
+    }
 
     private boolean hasColumn(String tableName, String columnName) {
         Integer cnt = jdbc.queryForObject("""
@@ -219,6 +264,8 @@ public class CabinetAnalyticsService {
     }
 
     private final JdbcTemplate jdbc;
+    private final PixieCoreMatchingClient matchingClient;
+    private final TransactionTemplate txTemplate;
     private final String pixieCoreUrl;
     private final String integrationApiKey;
     private final String adminUser;
@@ -228,18 +275,38 @@ public class CabinetAnalyticsService {
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
+    @Autowired
     public CabinetAnalyticsService(
             JdbcTemplate jdbc,
+            @Autowired(required = false) PixieCoreMatchingClient matchingClient,
+            @Autowired(required = false) PlatformTransactionManager txManager,
             @Value("${pixie.core.base-url:http://127.0.0.1:8080}") String pixieCoreUrl,
             @Value("${pixie.integration.api-key:pixie-lineflow-dev-key-change-me}") String integrationApiKey,
             @Value("${saas.auth.admin-username:admin}") String adminUser,
             @Value("${saas.auth.admin-password:admin123}") String adminPass
     ) {
         this.jdbc = jdbc;
+        this.matchingClient = matchingClient;
+        this.txTemplate = txManager != null ? new TransactionTemplate(txManager) : null;
         this.pixieCoreUrl = pixieCoreUrl.replaceAll("/+$", "");
         this.integrationApiKey = integrationApiKey == null ? "" : integrationApiKey.trim();
         this.adminUser = adminUser;
         this.adminPass = adminPass;
+    }
+
+    @PreDestroy
+    void shutdownHttp() {
+        try {
+            http.close();
+        } catch (Exception ignored) {}
+    }
+
+    private void runInTx(Runnable action) {
+        if (txTemplate != null) {
+            txTemplate.executeWithoutResult(st -> action.run());
+        } else {
+            action.run();
+        }
     }
 
     public record WorkspaceCtx(
@@ -788,70 +855,88 @@ public class CabinetAnalyticsService {
         return rows;
     }
 
-    @Transactional
     public Map<String, Object> replaceCompetitor(long workspaceId, long oldCompanyId, long newCompanyId) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        WorkspaceCtx ws = loadWorkspace(workspaceId);
-        if (newCompanyId == ws.companyId()) {
-            throw new IllegalArgumentException("Нельзя добавить собственный салон в список конкурентов");
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            WorkspaceCtx ws = loadWorkspace(workspaceId);
+            if (newCompanyId == ws.companyId()) {
+                throw new IllegalArgumentException("Нельзя добавить собственный салон в список конкурентов");
+            }
+            Integer exists = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM app.platform_companies WHERE id = ? AND is_active = TRUE",
+                    Integer.class, newCompanyId);
+            if (exists == null || exists == 0) {
+                throw new IllegalArgumentException("Выбранный салон не найден в базе");
+            }
+            int deleted = jdbc.update("""
+                    DELETE FROM saas.tracked_salons
+                    WHERE workspace_id = ? AND company_id = ? AND role = 'COMPETITOR'
+                    """, workspaceId, oldCompanyId);
+            if (deleted == 0) {
+                throw new IllegalArgumentException("Заменяемый конкурент не найден в вашем списке");
+            }
+            int distM = lookupDistanceM(ws.companyId(), newCompanyId);
+            jdbc.update("""
+                    INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
+                    VALUES (?, ?, 'COMPETITOR', ?, 50, 'MANUAL', true)
+                    ON CONFLICT (workspace_id, company_id) DO UPDATE SET is_active = true, source = 'MANUAL', distance_m = EXCLUDED.distance_m
+                    """, workspaceId, newCompanyId, distM);
+            markRematchNeededInTx(workspaceId);
+        });
+        if (matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, false);
         }
-        Integer exists = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM app.platform_companies WHERE id = ? AND is_active = TRUE",
-                Integer.class, newCompanyId);
-        if (exists == null || exists == 0) {
-            throw new IllegalArgumentException("Выбранный салон не найден в базе");
-        }
-        int deleted = jdbc.update("""
-                DELETE FROM saas.tracked_salons
-                WHERE workspace_id = ? AND company_id = ? AND role = 'COMPETITOR'
-                """, workspaceId, oldCompanyId);
-        if (deleted == 0) {
-            throw new IllegalArgumentException("Заменяемый конкурент не найден в вашем списке");
-        }
-        int distM = lookupDistanceM(ws.companyId(), newCompanyId);
-        jdbc.update("""
-                INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
-                VALUES (?, ?, 'COMPETITOR', ?, 50, 'MANUAL', true)
-                ON CONFLICT (workspace_id, company_id) DO UPDATE SET is_active = true, source = 'MANUAL', distance_m = EXCLUDED.distance_m
-                """, workspaceId, newCompanyId, distM);
         evictWorkspace(workspaceId);
         return getCompetitors(workspaceId);
     }
 
-    @Transactional
     public Map<String, Object> addCompetitor(long workspaceId, long newCompanyId) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        WorkspaceCtx ws = loadWorkspace(workspaceId);
-        if (newCompanyId == ws.companyId()) {
-            throw new IllegalArgumentException("Нельзя добавить собственный салон в список конкурентов");
+        boolean[] changed = {false};
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            WorkspaceCtx ws = loadWorkspace(workspaceId);
+            if (newCompanyId == ws.companyId()) {
+                throw new IllegalArgumentException("Нельзя добавить собственный салон в список конкурентов");
+            }
+            Integer exists = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM app.platform_companies WHERE id = ? AND is_active = TRUE",
+                    Integer.class, newCompanyId);
+            if (exists == null || exists == 0) {
+                throw new IllegalArgumentException("Выбранный салон не найден в базе");
+            }
+            List<Long> current = loadTrackedCompetitorIds(ws.workspaceId(), ws.companyId(), 100);
+            if (current.contains(newCompanyId)) {
+                return;
+            }
+            if (current.size() >= ws.totalCompetitorsLimit()) {
+                throw new IllegalArgumentException("Достигнут лимит тарифа (" + ws.totalCompetitorsLimit() + " конкурентов). Замените одного из списка или добавьте слот «+1 конкурент».");
+            }
+            int distM = lookupDistanceM(ws.companyId(), newCompanyId);
+            jdbc.update("""
+                    INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
+                    VALUES (?, ?, 'COMPETITOR', ?, ?, 'MANUAL', true)
+                    ON CONFLICT (workspace_id, company_id) DO UPDATE SET is_active = true, source = 'MANUAL'
+                    """, workspaceId, newCompanyId, distM, current.size() + 1);
+            markRematchNeededInTx(workspaceId);
+            changed[0] = true;
+        });
+        if (changed[0] && matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, false);
         }
-        Integer exists = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM app.platform_companies WHERE id = ? AND is_active = TRUE",
-                Integer.class, newCompanyId);
-        if (exists == null || exists == 0) {
-            throw new IllegalArgumentException("Выбранный салон не найден в базе");
-        }
-        List<Long> current = loadTrackedCompetitorIds(ws.workspaceId(), ws.companyId(), 100);
-        if (current.contains(newCompanyId)) {
-            return getCompetitors(workspaceId);
-        }
-        if (current.size() >= ws.totalCompetitorsLimit()) {
-            throw new IllegalArgumentException("Достигнут лимит тарифа (" + ws.totalCompetitorsLimit() + " конкурентов). Замените одного из списка или добавьте слот «+1 конкурент».");
-        }
-        int distM = lookupDistanceM(ws.companyId(), newCompanyId);
-        jdbc.update("""
-                INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
-                VALUES (?, ?, 'COMPETITOR', ?, ?, 'MANUAL', true)
-                ON CONFLICT (workspace_id, company_id) DO UPDATE SET is_active = true, source = 'MANUAL'
-                """, workspaceId, newCompanyId, distM, current.size() + 1);
         evictWorkspace(workspaceId);
         return getCompetitors(workspaceId);
     }
 
-    @Transactional
     public Map<String, Object> removeCompetitor(long workspaceId, long companyIdToRemove) {
-        jdbc.update("DELETE FROM saas.tracked_salons WHERE workspace_id = ? AND company_id = ? AND role = 'COMPETITOR'",
-                workspaceId, companyIdToRemove);
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            jdbc.update("DELETE FROM saas.tracked_salons WHERE workspace_id = ? AND company_id = ? AND role = 'COMPETITOR'",
+                    workspaceId, companyIdToRemove);
+            markRematchNeededInTx(workspaceId);
+        });
+        if (matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, false);
+        }
         evictWorkspace(workspaceId);
         return getCompetitors(workspaceId);
     }
@@ -942,24 +1027,10 @@ public class CabinetAnalyticsService {
             }
         }, allIds.toArray());
 
-        // Index competitor services as Matcher Candidates (by canonical_code and full list)
-        Map<Long, List<ServiceNameMatcher.Candidate>> compAllCands = new HashMap<>();
-        Map<Long, Map<String, List<ServiceNameMatcher.Candidate>>> compCandsByCanonical = new HashMap<>();
-        for (var e : compSvcsMap.entrySet()) {
-            List<ServiceNameMatcher.Candidate> allList = new ArrayList<>();
-            Map<String, List<ServiceNameMatcher.Candidate>> cm = new HashMap<>();
-            for (RawSvc s : e.getValue()) {
-                var cand = new ServiceNameMatcher.Candidate(s.id(), s.name(), s.category(), s.canonicalCode(), s.clusterCode(), s.midPrice());
-                allList.add(cand);
-                if (s.canonicalCode() != null && !s.canonicalCode().isBlank()) {
-                    cm.computeIfAbsent(s.canonicalCode(), k -> new ArrayList<>()).add(cand);
-                }
-            }
-            compAllCands.put(e.getKey(), allList);
-            compCandsByCanonical.put(e.getKey(), cm);
-        }
+        // Ensure PixieCore (Single Matching Authority) has materialized AUTO pairs & ranks for current competitors
+        boolean matchingPending = !ensureWorkspaceMatchesFresh(workspaceId, compIds);
 
-        // Load user-managed service rows (own_service_id or SVC:<ownServiceId> in saas.tracked_services) and manual pairs (saas.anchor_pairs)
+        // Load user-managed service rows (own_service_id or SVC:<ownServiceId> in saas.tracked_services)
         List<Long> savedOwnIds = new ArrayList<>();
         if (supportsOwnServiceId()) {
             jdbc.query("""
@@ -995,17 +1066,23 @@ public class CabinetAnalyticsService {
             }, workspaceId);
         }
 
-        Map<Long, Map<Long, Long>> manualPairs = loadManualAnchorPairs(workspaceId);
-        for (Long sid : manualPairs.keySet()) {
-            if (!savedOwnIds.contains(sid)) savedOwnIds.add(sid);
+        // Load ALL unified matches (MANUAL, EXCLUDED, AUTO) materialized in saas.anchor_pairs
+        Map<Long, Map<Long, StoredMatch>> allMatches = loadAllAnchorPairs(workspaceId);
+        // Only fall back to MANUAL anchor_pairs when tracked_services is completely empty (legacy migration).
+        // When tracked_services has active rows, it is the sole authority across MiniApp, PixieApp, and PDF.
+        if (savedOwnIds.isEmpty()) {
+            for (var e : allMatches.entrySet()) {
+                boolean hasManualPair = e.getValue().values().stream()
+                        .anyMatch(m -> "MANUAL".equals(m.source()) && m.compServiceId() != null);
+                if (hasManualPair && !savedOwnIds.contains(e.getKey())) {
+                    savedOwnIds.add(e.getKey());
+                }
+            }
         }
 
         int limit = ws.plan().servicesLimit();
-        boolean hasExplicitConfig = !savedOwnIds.isEmpty();
-
-        // Build candidate rows: either user's explicit list, or smart initial set up to plan limit
         List<RawSvc> selectedRows = new ArrayList<>();
-        if (hasExplicitConfig) {
+        if (!savedOwnIds.isEmpty()) {
             for (long sid : savedOwnIds) {
                 RawSvc own = svcById.get(sid);
                 if (own != null && own.companyId() == ws.companyId() && own.midPrice() > 0) {
@@ -1013,50 +1090,55 @@ public class CabinetAnalyticsService {
                 }
                 if (selectedRows.size() >= limit) break;
             }
-        } else {
-            // Unified initial own services ranking: highest confirmed match coverage across competitors + diverse directions
-            List<ServiceNameMatcher.Candidate> ownCands = ownSvcs.stream()
-                    .map(o -> new ServiceNameMatcher.Candidate(o.id(), o.name(), o.category(), o.canonicalCode(), o.clusterCode(), o.midPrice()))
-                    .toList();
-            Set<String> anchorCodes = tax.anchorCodes();
-            List<ServiceNameMatcher.RankedService> ranked = ServiceNameMatcher.rankOwnServices(ownCands, compAllCands, anchorCodes);
-            List<ServiceNameMatcher.RankedService> top = ServiceNameMatcher.selectDiverseTopServices(ranked, limit);
-            for (ServiceNameMatcher.RankedService r : top) {
-                if (r.matchedCompsCount() <= 0) continue;
-                RawSvc svc = svcById.get(r.service().id());
-                if (svc != null) selectedRows.add(svc);
+        } else if (supportsV31Matching()) {
+            // Read PixieCore's pre-ranked primary-grade recommended services directly from DB
+            List<Long> rankedIds = jdbc.queryForList("""
+                    SELECT own_service_id
+                    FROM saas.workspace_service_ranks
+                    WHERE workspace_id = ? AND is_primary_grade = TRUE
+                    ORDER BY is_recommended DESC, rank_order ASC
+                    LIMIT ?
+                    """, Long.class, workspaceId, limit);
+            for (long sid : rankedIds) {
+                RawSvc svc = svcById.get(sid);
+                if (svc != null && svc.companyId() == ws.companyId() && svc.midPrice() > 0) {
+                    selectedRows.add(svc);
+                }
+            }
+        }
+        if (selectedRows.isEmpty() && savedOwnIds.isEmpty()) {
+            // Graceful fallback if PixieCore was offline on very first workspace creation
+            for (RawSvc own : ownSvcs) {
+                selectedRows.add(own);
+                if (selectedRows.size() >= limit) break;
             }
         }
 
-        // Build comparison table rows
-        Set<Long> manualConfiguredCompIds = new HashSet<>();
-        for (Map<Long, Long> mp : manualPairs.values()) {
-            manualConfiguredCompIds.addAll(mp.keySet());
-        }
-
+        // Build comparison table rows strictly from persisted saas.anchor_pairs (zero local matching!)
         List<Map<String, Object>> comparisons = new ArrayList<>();
         List<Double> diffsPct = new ArrayList<>();
         Set<Long> addedIds = new HashSet<>();
 
         for (RawSvc own : selectedRows) {
             addedIds.add(own.id());
-            Map<Long, Long> manualForOwn = manualPairs.getOrDefault(own.id(), Map.of());
+            Map<Long, StoredMatch> matchesForOwn = allMatches.getOrDefault(own.id(), Map.of());
+            boolean rowHasManual = matchesForOwn.values().stream().anyMatch(m -> !"AUTO".equals(m.source()));
             List<Double> cVals = new ArrayList<>();
             List<Map<String, Object>> pairs = new ArrayList<>();
 
             for (long cid : compIds) {
                 RawSvc matched = null;
-                Long compSid = manualForOwn.get(cid);
-                if (compSid != null) {
-                    matched = svcById.get(compSid);
-                } else if (shouldAutoMatchPricingCell(hasExplicitConfig, manualForOwn, manualConfiguredCompIds, cid)) {
-                    var ownCand = new ServiceNameMatcher.Candidate(own.id(), own.name(), own.category(), own.canonicalCode(), own.clusterCode(), own.midPrice());
-                    List<ServiceNameMatcher.Candidate> ccPool = own.canonicalCode() != null
-                            ? compCandsByCanonical.getOrDefault(cid, Map.of()).get(own.canonicalCode())
-                            : null;
-                    List<ServiceNameMatcher.Candidate> allPool = compAllCands.getOrDefault(cid, List.of());
-                    var best = ServiceNameMatcher.findBestMatchWithFallback(ownCand, ccPool, allPool);
-                    if (best.isPresent()) matched = svcById.get(best.get().id());
+                StoredMatch sm = matchesForOwn.get(cid);
+                String cellMode = "NONE";
+                if (sm != null) {
+                    if ("EXCLUDED".equals(sm.source())) {
+                        cellMode = "EXCLUDED";
+                    } else if (sm.compServiceId() != null) {
+                        matched = svcById.get(sm.compServiceId());
+                        if (matched != null) {
+                            cellMode = sm.source();
+                        }
+                    }
                 }
                 if (matched != null && matched.midPrice() > 0) {
                     cVals.add(matched.midPrice());
@@ -1067,7 +1149,8 @@ public class CabinetAnalyticsService {
                         "compServiceId", matched == null ? null : matched.id(),
                         "compServiceName", matched == null ? null : matched.name(),
                         "compPrice", matched == null ? null : Math.round(matched.midPrice()),
-                        "compPriceLabel", matched == null ? "—" : matched.priceLabel()
+                        "compPriceLabel", matched == null ? "—" : matched.priceLabel(),
+                        "matchMode", cellMode
                 ));
             }
 
@@ -1091,7 +1174,7 @@ public class CabinetAnalyticsService {
                     "fromPrice", minP,
                     "toPrice", maxP,
                     "compsCount", cVals.size(),
-                    "matchMode", manualForOwn.isEmpty() ? "AUTO" : "MANUAL",
+                    "matchMode", rowHasManual ? "MANUAL" : "AUTO",
                     "pairs", pairs
             ));
         }
@@ -1250,137 +1333,194 @@ public class CabinetAnalyticsService {
                 "missingServices", missing,
                 "priceShifts30d", shifts,
                 "priceShiftDays", shiftDays,
+                "matchingPending", matchingPending,
                 "planCapabilities", buildPlanCapabilities(ws.plan())
         );
     }
 
-    @Transactional
     public Map<String, Object> saveServiceComparisonRow(long workspaceId, long ownServiceId, Map<Long, Long> competitorPairs) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        WorkspaceCtx ws = loadWorkspace(workspaceId);
-        Integer ownOk = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ?",
-                Integer.class, ownServiceId, ws.companyId());
-        if (ownOk == null || ownOk == 0) {
-            throw new IllegalArgumentException("Услуга не принадлежит вашему салону");
-        }
-        if (competitorPairs != null && competitorPairs.size() > 30) {
-            throw new IllegalArgumentException("Слишком много пар сопоставления (максимум 30)");
-        }
+        // Ensure PixieCore has materialized ranks/AUTO pairs BEFORE opening the write transaction (prevents FOR UPDATE deadlock)
+        WorkspaceCtx wsPre = loadWorkspace(workspaceId);
+        List<Long> preComps = loadTrackedCompetitorIds(wsPre.workspaceId(), wsPre.companyId(), wsPre.totalCompetitorsLimit());
+        ensureWorkspaceMatchesFresh(workspaceId, preComps);
 
-        // If this is the first manual edit, materialize the current displayed rows into saas.tracked_services & saas.anchor_pairs
-        materializeInitialServiceRowsIfEmpty(workspaceId);
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            WorkspaceCtx ws = loadWorkspace(workspaceId);
+            Integer ownOk = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ?",
+                    Integer.class, ownServiceId, ws.companyId());
+            if (ownOk == null || ownOk == 0) {
+                throw new IllegalArgumentException("Услуга не принадлежит вашему салону");
+            }
+            if (competitorPairs != null && competitorPairs.size() > 30) {
+                throw new IllegalArgumentException("Слишком много пар сопоставления (максимум 30)");
+            }
 
-        boolean hasOwnCol = supportsOwnServiceId();
-        String rowKey = SVC_ROW_PREFIX + ownServiceId;
-        List<Long> existingOwnIds = new ArrayList<>();
-        if (hasOwnCol) {
-            jdbc.query("""
-                    SELECT canonical_code, own_service_id FROM saas.tracked_services
-                    WHERE workspace_id = ? AND is_active = TRUE
-                      AND (own_service_id IS NOT NULL OR canonical_code LIKE 'SVC:%')
-                    ORDER BY sort_order ASC, id ASC
-                    """, rs -> {
-                long oid = rs.getLong("own_service_id");
-                if (!rs.wasNull() && oid > 0) {
-                    if (!existingOwnIds.contains(oid)) existingOwnIds.add(oid);
-                    return;
-                }
-                String c = rs.getString("canonical_code");
-                if (c != null && c.startsWith(SVC_ROW_PREFIX)) {
-                    try {
-                        long sid = Long.parseLong(c.substring(SVC_ROW_PREFIX.length()));
-                        if (!existingOwnIds.contains(sid)) existingOwnIds.add(sid);
-                    } catch (NumberFormatException ignored) {}
-                }
-            }, workspaceId);
-        } else {
-            jdbc.query(
-                    "SELECT canonical_code FROM saas.tracked_services WHERE workspace_id = ? AND is_active = TRUE AND canonical_code LIKE 'SVC:%' ORDER BY sort_order ASC, id ASC",
-                    rs -> {
-                        String c = rs.getString("canonical_code");
+            // If this is the first manual edit, materialize the initial ranked rows into saas.tracked_services (pure SQL, no HTTP!)
+            materializeInitialServiceRowsInTx(workspaceId, ws);
+
+            boolean hasOwnCol = supportsOwnServiceId();
+            String rowKey = SVC_ROW_PREFIX + ownServiceId;
+            List<Long> existingOwnIds = new ArrayList<>();
+            if (hasOwnCol) {
+                jdbc.query("""
+                        SELECT canonical_code, own_service_id FROM saas.tracked_services
+                        WHERE workspace_id = ? AND is_active = TRUE
+                          AND (own_service_id IS NOT NULL OR canonical_code LIKE 'SVC:%')
+                        ORDER BY sort_order ASC, id ASC
+                        """, rs -> {
+                    long oid = rs.getLong("own_service_id");
+                    if (!rs.wasNull() && oid > 0) {
+                        if (!existingOwnIds.contains(oid)) existingOwnIds.add(oid);
+                        return;
+                    }
+                    String c = rs.getString("canonical_code");
+                    if (c != null && c.startsWith(SVC_ROW_PREFIX)) {
                         try {
                             long sid = Long.parseLong(c.substring(SVC_ROW_PREFIX.length()));
                             if (!existingOwnIds.contains(sid)) existingOwnIds.add(sid);
                         } catch (NumberFormatException ignored) {}
-                    }, workspaceId);
-        }
+                    }
+                }, workspaceId);
+            } else {
+                jdbc.query(
+                        "SELECT canonical_code FROM saas.tracked_services WHERE workspace_id = ? AND is_active = TRUE AND canonical_code LIKE 'SVC:%' ORDER BY sort_order ASC, id ASC",
+                        rs -> {
+                            String c = rs.getString("canonical_code");
+                            try {
+                                long sid = Long.parseLong(c.substring(SVC_ROW_PREFIX.length()));
+                                if (!existingOwnIds.contains(sid)) existingOwnIds.add(sid);
+                            } catch (NumberFormatException ignored) {}
+                        }, workspaceId);
+            }
 
-        boolean isNewRow = !existingOwnIds.contains(ownServiceId);
-        if (isNewRow && existingOwnIds.size() >= ws.plan().servicesLimit()) {
-            throw new IllegalArgumentException("Достигнут лимит тарифа (" + ws.plan().servicesLimit() + " услуг). Удалите лишнюю услугу или перейдите на старший тариф.");
-        }
+            boolean isNewRow = !existingOwnIds.contains(ownServiceId);
+            if (isNewRow && existingOwnIds.size() >= ws.plan().servicesLimit()) {
+                throw new IllegalArgumentException("Достигнут лимит тарифа (" + ws.plan().servicesLimit() + " услуг). Удалите лишнюю услугу или перейдите на старший тариф.");
+            }
 
-        if (isNewRow) {
-            String svcName = jdbc.queryForObject("SELECT name FROM collect.salon_services WHERE id = ?", String.class, ownServiceId);
-            String safeName = svcName == null ? rowKey : svcName.replaceAll("\\s+", " ").trim();
-            if (hasOwnCol) {
-                // Re-activate existing row by own_service_id first so V30 partial unique index never throws 500
-                int reactivated = jdbc.update("""
-                        UPDATE saas.tracked_services
-                        SET is_active = true, title_ru = ?, sort_order = ?
-                        WHERE workspace_id = ? AND own_service_id = ?
-                        """, safeName, existingOwnIds.size() + 1, workspaceId, ownServiceId);
-                if (reactivated == 0) {
+            if (isNewRow) {
+                String svcName = jdbc.queryForObject("SELECT name FROM collect.salon_services WHERE id = ?", String.class, ownServiceId);
+                String safeName = svcName == null ? rowKey : svcName.replaceAll("\\s+", " ").trim();
+                if (hasOwnCol) {
+                    // Re-activate existing row by own_service_id first so V30 partial unique index never throws 500
+                    int reactivated = jdbc.update("""
+                            UPDATE saas.tracked_services
+                            SET is_active = true, title_ru = ?, sort_order = ?
+                            WHERE workspace_id = ? AND own_service_id = ?
+                            """, safeName, existingOwnIds.size() + 1, workspaceId, ownServiceId);
+                    if (reactivated == 0) {
+                        jdbc.update("""
+                                INSERT INTO saas.tracked_services (workspace_id, canonical_code, own_service_id, title_ru, sort_order, is_active)
+                                VALUES (?, ?, ?, ?, ?, true)
+                                ON CONFLICT (workspace_id, canonical_code) DO UPDATE
+                                SET is_active = true, own_service_id = EXCLUDED.own_service_id, title_ru = EXCLUDED.title_ru
+                                """, workspaceId, rowKey, ownServiceId, safeName, existingOwnIds.size() + 1);
+                    }
+                } else {
                     jdbc.update("""
-                            INSERT INTO saas.tracked_services (workspace_id, canonical_code, own_service_id, title_ru, sort_order, is_active)
-                            VALUES (?, ?, ?, ?, ?, true)
-                            ON CONFLICT (workspace_id, canonical_code) DO UPDATE
-                            SET is_active = true, own_service_id = EXCLUDED.own_service_id, title_ru = EXCLUDED.title_ru
-                            """, workspaceId, rowKey, ownServiceId, safeName, existingOwnIds.size() + 1);
+                            INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, sort_order, is_active)
+                            VALUES (?, ?, ?, ?, true)
+                            ON CONFLICT (workspace_id, canonical_code) DO UPDATE SET is_active = true, title_ru = EXCLUDED.title_ru
+                            """, workspaceId, rowKey, safeName, existingOwnIds.size() + 1);
+                }
+            }
+
+            // Save explicit MANUAL pairs and mark intentionally emptied tracked competitors as EXCLUDED
+            List<Long> allowedCompList = loadTrackedCompetitorIds(workspaceId, ws.companyId(), ws.totalCompetitorsLimit());
+            Set<Long> allowedCompIds = new HashSet<>(allowedCompList);
+            boolean v31 = supportsV31Matching();
+            jdbc.update("DELETE FROM saas.anchor_pairs WHERE workspace_id = ? AND own_service_id = ?", workspaceId, ownServiceId);
+            Set<Long> savedComps = new HashSet<>();
+            if (competitorPairs != null) {
+                for (var e : competitorPairs.entrySet()) {
+                    Long compCid = e.getKey();
+                    Long compSid = e.getValue();
+                    if (compCid == null || compSid == null || compSid <= 0 || !allowedCompIds.contains(compCid)) continue;
+                    Integer ok = jdbc.queryForObject(
+                            "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ? AND is_active = TRUE",
+                            Integer.class, compSid, compCid);
+                    if (ok != null && ok > 0) {
+                        if (v31) {
+                            jdbc.update("""
+                                    INSERT INTO saas.anchor_pairs (workspace_id, own_service_id, comp_company_id, comp_service_id, match_score, approved, match_source, updated_at)
+                                    VALUES (?, ?, ?, ?, 100.0, true, 'MANUAL', clock_timestamp())
+                                    ON CONFLICT (workspace_id, own_service_id, comp_company_id) DO UPDATE
+                                    SET comp_service_id = EXCLUDED.comp_service_id, match_score = 100.0, approved = true, match_source = 'MANUAL', updated_at = clock_timestamp()
+                                    """, workspaceId, ownServiceId, compCid, compSid);
+                        } else {
+                            jdbc.update("""
+                                    INSERT INTO saas.anchor_pairs (workspace_id, own_service_id, comp_company_id, comp_service_id, match_score, approved)
+                                    VALUES (?, ?, ?, ?, 100.0, true)
+                                    """, workspaceId, ownServiceId, compCid, compSid);
+                        }
+                        savedComps.add(compCid);
+                    }
+                }
+            }
+            if (v31) {
+                for (long compCid : allowedCompList) {
+                    if (savedComps.contains(compCid)) continue;
+                    jdbc.update("""
+                            INSERT INTO saas.anchor_pairs (workspace_id, own_service_id, comp_company_id, comp_service_id, match_score, approved, match_source, updated_at)
+                            VALUES (?, ?, ?, NULL, 0.0, true, 'EXCLUDED', clock_timestamp())
+                            ON CONFLICT (workspace_id, own_service_id, comp_company_id) DO UPDATE
+                            SET comp_service_id = NULL, match_score = 0.0, approved = true, match_source = 'EXCLUDED', updated_at = clock_timestamp()
+                            """, workspaceId, ownServiceId, compCid);
+                }
+            }
+        });
+
+        evictWorkspace(workspaceId);
+        return getPricing(workspaceId);
+    }
+
+    public Map<String, Object> removeServiceComparisonRow(long workspaceId, long ownServiceId) {
+        // Ensure PixieCore has materialized ranks/AUTO pairs BEFORE opening the write transaction
+        WorkspaceCtx wsPre = loadWorkspace(workspaceId);
+        List<Long> preComps = loadTrackedCompetitorIds(wsPre.workspaceId(), wsPre.companyId(), wsPre.totalCompetitorsLimit());
+        ensureWorkspaceMatchesFresh(workspaceId, preComps);
+
+        boolean[] needRematch = {false};
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            WorkspaceCtx ws = loadWorkspace(workspaceId);
+            materializeInitialServiceRowsInTx(workspaceId, ws);
+            if (supportsOwnServiceId()) {
+                jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ? AND (own_service_id = ? OR canonical_code = ?)",
+                        workspaceId, ownServiceId, SVC_ROW_PREFIX + ownServiceId);
+            } else {
+                jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ? AND canonical_code = ?",
+                        workspaceId, SVC_ROW_PREFIX + ownServiceId);
+            }
+            if (supportsV31Matching()) {
+                // Remove only user overrides (MANUAL/EXCLUDED); keep AUTO rows intact and refresh AUTO if overrides existed
+                int deletedOverrides = jdbc.update("""
+                        DELETE FROM saas.anchor_pairs
+                        WHERE workspace_id = ? AND own_service_id = ? AND COALESCE(match_source, 'MANUAL') <> 'AUTO'
+                        """, workspaceId, ownServiceId);
+                if (deletedOverrides > 0) {
+                    markRematchNeededInTx(workspaceId);
+                    needRematch[0] = true;
                 }
             } else {
-                jdbc.update("""
-                        INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, sort_order, is_active)
-                        VALUES (?, ?, ?, ?, true)
-                        ON CONFLICT (workspace_id, canonical_code) DO UPDATE SET is_active = true, title_ru = EXCLUDED.title_ru
-                        """, workspaceId, rowKey, safeName, existingOwnIds.size() + 1);
+                jdbc.update("DELETE FROM saas.anchor_pairs WHERE workspace_id = ? AND own_service_id = ?",
+                        workspaceId, ownServiceId);
             }
+        });
+        if (needRematch[0] && matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, false);
         }
-
-        // Replace pairs for this ownServiceId strictly across tracked competitors
-        Set<Long> allowedCompIds = new HashSet<>(loadTrackedCompetitorIds(workspaceId, ws.companyId(), ws.totalCompetitorsLimit()));
-        jdbc.update("DELETE FROM saas.anchor_pairs WHERE workspace_id = ? AND own_service_id = ?", workspaceId, ownServiceId);
-        if (competitorPairs != null) {
-            for (var e : competitorPairs.entrySet()) {
-                Long compCid = e.getKey();
-                Long compSid = e.getValue();
-                if (compCid == null || compSid == null || compSid <= 0 || !allowedCompIds.contains(compCid)) continue;
-                Integer ok = jdbc.queryForObject(
-                        "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ? AND is_active = TRUE",
-                        Integer.class, compSid, compCid);
-                if (ok != null && ok > 0) {
-                    jdbc.update("""
-                            INSERT INTO saas.anchor_pairs (workspace_id, own_service_id, comp_company_id, comp_service_id, match_score, approved)
-                            VALUES (?, ?, ?, ?, 100.0, true)
-                            """, workspaceId, ownServiceId, compCid, compSid);
-                }
-            }
-        }
-
         evictWorkspace(workspaceId);
         return getPricing(workspaceId);
     }
 
-    @Transactional
-    public Map<String, Object> removeServiceComparisonRow(long workspaceId, long ownServiceId) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        materializeInitialServiceRowsIfEmpty(workspaceId);
-        if (supportsOwnServiceId()) {
-            jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ? AND (own_service_id = ? OR canonical_code = ?)",
-                    workspaceId, ownServiceId, SVC_ROW_PREFIX + ownServiceId);
-        } else {
-            jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ? AND canonical_code = ?",
-                    workspaceId, SVC_ROW_PREFIX + ownServiceId);
-        }
-        jdbc.update("DELETE FROM saas.anchor_pairs WHERE workspace_id = ? AND own_service_id = ?",
-                workspaceId, ownServiceId);
-        evictWorkspace(workspaceId);
-        return getPricing(workspaceId);
-    }
-
-    @SuppressWarnings("unchecked")
-    private void materializeInitialServiceRowsIfEmpty(long workspaceId) {
+    /**
+     * Pure-SQL in-transaction materialization of initial tracked services when {@code saas.tracked_services}
+     * is empty before the first manual edit. Never calls PixieCore over HTTP while holding {@code FOR UPDATE}.
+     */
+    private void materializeInitialServiceRowsInTx(long workspaceId, WorkspaceCtx ws) {
         boolean hasOwnCol = supportsOwnServiceId();
         Integer cnt = hasOwnCol
                 ? jdbc.queryForObject(
@@ -1391,13 +1531,35 @@ public class CabinetAnalyticsService {
                         Integer.class, workspaceId);
         if (cnt != null && cnt > 0) return;
 
-        Map<String, Object> cur = computePricing(workspaceId);
-        List<Map<String, Object>> comps = (List<Map<String, Object>>) cur.getOrDefault("comparisons", List.of());
+        int limit = ws.plan().servicesLimit();
+        List<Map<String, Object>> seedRows = new ArrayList<>();
+        if (supportsV31Matching()) {
+            seedRows = jdbc.queryForList("""
+                    SELECT r.own_service_id AS sid, s.name AS title
+                    FROM saas.workspace_service_ranks r
+                    JOIN collect.salon_services s ON s.id = r.own_service_id
+                    WHERE r.workspace_id = ? AND r.is_primary_grade = TRUE
+                      AND s.company_id = ? AND s.is_active = TRUE
+                      AND (COALESCE(s.price_min, 0) > 0 OR COALESCE(s.price_max, 0) > 0)
+                    ORDER BY r.is_recommended DESC, r.rank_order ASC
+                    LIMIT ?
+                    """, workspaceId, ws.companyId(), limit);
+        }
+        if (seedRows.isEmpty()) {
+            seedRows = jdbc.queryForList("""
+                    SELECT id AS sid, name AS title
+                    FROM collect.salon_services
+                    WHERE company_id = ? AND is_active = TRUE
+                      AND (COALESCE(price_min, 0) > 0 OR COALESCE(price_max, 0) > 0)
+                    ORDER BY COALESCE(display_order, 9999) ASC, id ASC
+                    LIMIT ?
+                    """, ws.companyId(), limit);
+        }
         int ord = 1;
-        for (var row : comps) {
-            Long sid = row.get("ownServiceId") instanceof Number n ? n.longValue() : null;
+        for (var row : seedRows) {
+            Long sid = row.get("sid") instanceof Number n ? n.longValue() : null;
             if (sid == null) continue;
-            String title = String.valueOf(row.getOrDefault("title", ""));
+            String title = String.valueOf(row.getOrDefault("title", "")).replaceAll("\\s+", " ").trim();
             if (hasOwnCol) {
                 jdbc.update("""
                         INSERT INTO saas.tracked_services (workspace_id, canonical_code, own_service_id, title_ru, sort_order, is_active)
@@ -1411,103 +1573,76 @@ public class CabinetAnalyticsService {
                         ON CONFLICT (workspace_id, canonical_code) DO UPDATE SET is_active = true
                         """, workspaceId, SVC_ROW_PREFIX + sid, title, ord++);
             }
-            List<Map<String, Object>> pairs = (List<Map<String, Object>>) row.getOrDefault("pairs", List.of());
-            for (var p : pairs) {
-                Long cid = p.get("compCompanyId") instanceof Number n ? n.longValue() : null;
-                Long csid = p.get("compServiceId") instanceof Number n ? n.longValue() : null;
-                if (cid != null && csid != null && csid > 0) {
-                    jdbc.update("""
-                            INSERT INTO saas.anchor_pairs (workspace_id, own_service_id, comp_company_id, comp_service_id, match_score, approved)
-                            VALUES (?, ?, ?, ?, 100.0, true)
-                            ON CONFLICT (workspace_id, own_service_id, comp_company_id, comp_service_id) DO NOTHING
-                            """, workspaceId, sid, cid, csid);
-                }
-            }
         }
     }
 
     public Map<String, Long> suggestCompetitorMatches(long workspaceId, long ownServiceId) {
         WorkspaceCtx ws = loadWorkspace(workspaceId);
         List<Long> compIds = loadTrackedCompetitorIds(ws.workspaceId(), ws.companyId(), ws.totalCompetitorsLimit());
-        List<Map<String, Object>> ownRows = jdbc.queryForList("""
-                SELECT id, name, COALESCE(category_name, '') AS cat, canonical_code, cluster_code,
-                       CASE WHEN COALESCE(price_min, 0) > 0 AND COALESCE(price_max, 0) > COALESCE(price_min, 0)
-                            THEN (price_min + price_max) / 2.0
-                            ELSE COALESCE(NULLIF(GREATEST(price_min, 0), 0), NULLIF(GREATEST(price_max, 0), 0)) END AS price
-                FROM collect.salon_services WHERE id = ? AND company_id = ?
-                """, ownServiceId, ws.companyId());
-        if (ownRows.isEmpty() || compIds.isEmpty()) return Map.of();
+        if (compIds.isEmpty()) return Map.of();
+        ensureWorkspaceMatchesFresh(workspaceId, compIds);
 
-        var o = ownRows.get(0);
-        ServiceNameMatcher.Candidate ownCand = new ServiceNameMatcher.Candidate(
-                ownServiceId,
-                Objects.toString(o.get("name"), ""),
-                Objects.toString(o.get("cat"), ""),
-                (String) o.get("canonical_code"),
-                (String) o.get("cluster_code"),
-                o.get("price") instanceof Number n ? n.doubleValue() : null
-        );
-
-        String cIn = String.join(",", Collections.nCopies(compIds.size(), "?"));
-        Map<Long, List<ServiceNameMatcher.Candidate>> byComp = new HashMap<>();
-        Map<Long, List<ServiceNameMatcher.Candidate>> byCompCanonical = new HashMap<>();
-        jdbc.query("""
-                SELECT id, company_id, name, COALESCE(category_name, '') AS cat, canonical_code, cluster_code,
-                       CASE WHEN COALESCE(price_min, 0) > 0 AND COALESCE(price_max, 0) > COALESCE(price_min, 0)
-                            THEN (price_min + price_max) / 2.0
-                            ELSE COALESCE(NULLIF(GREATEST(price_min, 0), 0), NULLIF(GREATEST(price_max, 0), 0)) END AS price
-                FROM collect.salon_services
-                WHERE company_id IN (""" + cIn + ") AND is_active = TRUE", rs -> {
-            Double pr = getNullableDouble(rs, "price");
-            if (pr == null || pr <= 0) return;
-            long compId = rs.getLong("company_id");
-            String cc = rs.getString("canonical_code");
-            var cand = new ServiceNameMatcher.Candidate(
-                    rs.getLong("id"), rs.getString("name"), rs.getString("cat"),
-                    cc, rs.getString("cluster_code"), pr);
-            byComp.computeIfAbsent(compId, k -> new ArrayList<>()).add(cand);
-            if (ownCand.canonicalCode() != null && ownCand.canonicalCode().equals(cc)) {
-                byCompCanonical.computeIfAbsent(compId, k -> new ArrayList<>()).add(cand);
-            }
-        }, compIds.toArray());
+        Map<Long, Long> stored = new HashMap<>();
+        if (supportsV31Matching()) {
+            jdbc.query("""
+                    SELECT ap.comp_company_id, ap.comp_service_id
+                    FROM saas.anchor_pairs ap
+                    JOIN collect.salon_services s ON s.id = ap.comp_service_id AND s.is_active = TRUE
+                    WHERE ap.workspace_id = ?
+                      AND ap.own_service_id = ?
+                      AND ap.comp_service_id IS NOT NULL
+                      AND COALESCE(ap.match_source, 'MANUAL') <> 'EXCLUDED'
+                    """, rs -> {
+                stored.put(rs.getLong("comp_company_id"), rs.getLong("comp_service_id"));
+            }, workspaceId, ownServiceId);
+        } else {
+            jdbc.query("""
+                    SELECT ap.comp_company_id, ap.comp_service_id
+                    FROM saas.anchor_pairs ap
+                    JOIN collect.salon_services s ON s.id = ap.comp_service_id AND s.is_active = TRUE
+                    WHERE ap.workspace_id = ? AND ap.own_service_id = ? AND ap.approved = TRUE
+                    """, rs -> {
+                stored.put(rs.getLong("comp_company_id"), rs.getLong("comp_service_id"));
+            }, workspaceId, ownServiceId);
+        }
 
         Map<String, Long> out = new LinkedHashMap<>();
         for (long cid : compIds) {
-            var best = ServiceNameMatcher.findBestMatchWithFallback(
-                    ownCand,
-                    byCompCanonical.get(cid),
-                    byComp.getOrDefault(cid, List.of())
-            );
-            out.put(String.valueOf(cid), best.map(ServiceNameMatcher.Candidate::id).orElse(null));
+            out.put(String.valueOf(cid), stored.get(cid));
         }
         return out;
     }
 
-    @Transactional
     public Map<String, Object> saveTrackedServices(long workspaceId, List<String> canonicalCodes) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        WorkspaceCtx ws = loadWorkspace(workspaceId);
-        int svcLimit = ws.plan().servicesLimit();
-        List<String> clean = canonicalCodes == null ? List.of()
-                : canonicalCodes.stream()
-                .filter(s -> s != null && !s.isBlank() && s.trim().length() <= 80)
-                .map(String::trim)
-                .distinct()
-                .limit(svcLimit)
-                .toList();
-        if (clean.isEmpty()) {
-            throw new IllegalArgumentException("Выберите хотя бы одну услугу для отслеживания");
-        }
-        jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ?", workspaceId);
-        Map<String, String> titles = new HashMap<>();
-        jdbc.query("SELECT canonical_code, MIN(title_ru) AS t FROM collect.service_taxonomy GROUP BY canonical_code",
-                rs -> { titles.put(rs.getString("canonical_code"), cleanTitle(rs.getString("t"))); });
-        int ord = 1;
-        for (String code : clean) {
-            jdbc.update("""
-                    INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, sort_order, is_active)
-                    VALUES (?, ?, ?, ?, true)
-                    """, workspaceId, code, titles.getOrDefault(code, code), ord++);
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            WorkspaceCtx ws = loadWorkspace(workspaceId);
+            int svcLimit = ws.plan().servicesLimit();
+            List<String> clean = canonicalCodes == null ? List.of()
+                    : canonicalCodes.stream()
+                    .filter(s -> s != null && !s.isBlank() && s.trim().length() <= 80)
+                    .map(String::trim)
+                    .distinct()
+                    .limit(svcLimit)
+                    .toList();
+            if (clean.isEmpty()) {
+                throw new IllegalArgumentException("Выберите хотя бы одну услугу для отслеживания");
+            }
+            jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ?", workspaceId);
+            Map<String, String> titles = new HashMap<>();
+            jdbc.query("SELECT canonical_code, MIN(title_ru) AS t FROM collect.service_taxonomy GROUP BY canonical_code",
+                    rs -> { titles.put(rs.getString("canonical_code"), cleanTitle(rs.getString("t"))); });
+            int ord = 1;
+            for (String code : clean) {
+                jdbc.update("""
+                        INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, sort_order, is_active)
+                        VALUES (?, ?, ?, ?, true)
+                        """, workspaceId, code, titles.getOrDefault(code, code), ord++);
+            }
+            markRematchNeededInTx(workspaceId);
+        });
+        if (matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, false);
         }
         evictWorkspace(workspaceId);
         return getPricing(workspaceId);
@@ -1523,8 +1658,9 @@ public class CabinetAnalyticsService {
         allIds.add(ws.companyId());
         allIds.addAll(compIds);
 
+        ensureWorkspaceMatchesFresh(workspaceId, compIds);
         Map<Long, Map<String, Object>> profiles = loadCompanyProfiles(allIds);
-        Map<Long, Map<Long, Long>> manualPairs = loadManualAnchorPairs(workspaceId);
+        Map<Long, Map<Long, StoredMatch>> allPairs = loadAllAnchorPairs(workspaceId);
 
         List<Map<String, Object>> competitors = new ArrayList<>();
         for (long cid : compIds) {
@@ -1569,52 +1705,32 @@ public class CabinetAnalyticsService {
             }
         }, allIds.toArray());
 
-        Map<Long, List<ServiceNameMatcher.Candidate>> compAllCands = new HashMap<>();
-        Map<Long, Map<String, List<ServiceNameMatcher.Candidate>>> compByCanonical = new HashMap<>();
-        for (var e : compSvcsMap.entrySet()) {
-            List<ServiceNameMatcher.Candidate> allC = new ArrayList<>();
-            Map<String, List<ServiceNameMatcher.Candidate>> cm = new HashMap<>();
-            for (SvcItem s : e.getValue()) {
-                var cand = new ServiceNameMatcher.Candidate(s.id(), s.name(), s.category(), s.canonicalCode(), s.clusterCode(), s.price());
-                allC.add(cand);
-                if (s.canonicalCode() != null && !s.canonicalCode().isBlank()) {
-                    cm.computeIfAbsent(s.canonicalCode(), k -> new ArrayList<>()).add(cand);
-                }
-            }
-            compAllCands.put(e.getKey(), allC);
-            compByCanonical.put(e.getKey(), cm);
-        }
-
         List<Map<String, Object>> rows = new ArrayList<>();
+        int manualTotal = 0;
         for (SvcItem own : ownSvcs) {
-            Map<Long, Long> manualForOwn = manualPairs.getOrDefault(own.id(), Map.of());
+            Map<Long, StoredMatch> matchesForOwn = allPairs.getOrDefault(own.id(), Map.of());
             List<Map<String, Object>> pairs = new ArrayList<>();
             int matchedCount = 0;
             boolean hasManual = false;
-            var ownCand = new ServiceNameMatcher.Candidate(
-                    own.id(), own.name(), own.category(), own.canonicalCode(), own.clusterCode(), own.price());
             for (long cid : compIds) {
-                Long manualCompSid = manualForOwn.get(cid);
+                StoredMatch sm = matchesForOwn.get(cid);
                 SvcItem matched = null;
                 String mode = "NONE";
-                if (manualCompSid != null) {
-                    matched = byId.get(manualCompSid);
-                    if (matched != null) {
-                        mode = "MANUAL";
+                if (sm != null) {
+                    if ("EXCLUDED".equals(sm.source())) {
+                        mode = "EXCLUDED";
                         hasManual = true;
-                        matchedCount++;
-                    }
-                }
-                if (matched == null) {
-                    List<ServiceNameMatcher.Candidate> ccPool = own.canonicalCode() != null
-                            ? compByCanonical.getOrDefault(cid, Map.of()).get(own.canonicalCode())
-                            : null;
-                    var best = ServiceNameMatcher.findBestMatchWithFallback(
-                            ownCand, ccPool, compAllCands.getOrDefault(cid, List.of()));
-                    if (best.isPresent()) {
-                        matched = byId.get(best.get().id());
-                        mode = "AUTO";
-                        matchedCount++;
+                        manualTotal++;
+                    } else if (sm.compServiceId() != null) {
+                        matched = byId.get(sm.compServiceId());
+                        if (matched != null) {
+                            mode = sm.source();
+                            matchedCount++;
+                            if ("MANUAL".equals(mode)) {
+                                hasManual = true;
+                                manualTotal++;
+                            }
+                        }
                     }
                 }
                 pairs.add(mapOf(
@@ -1659,49 +1775,97 @@ public class CabinetAnalyticsService {
                 "rows", rows,
                 "competitorServices", compCatalogs,
                 "totalOwnServices", rows.size(),
-                "manualMatchesCount", manualPairs.values().stream().mapToInt(Map::size).sum()
+                "manualMatchesCount", manualTotal
         );
     }
 
-    @Transactional
     public Map<String, Object> saveServiceMatch(long workspaceId, long ownServiceId, long compCompanyId, Long compServiceId) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        WorkspaceCtx ws = loadWorkspace(workspaceId);
-        List<Long> allowedComps = loadTrackedCompetitorIds(workspaceId, ws.companyId(), ws.totalCompetitorsLimit());
-        if (!allowedComps.contains(compCompanyId)) {
-            throw new IllegalArgumentException("Этот салон не входит в список отслеживаемых конкурентов");
-        }
-        Integer ownOk = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ?",
-                Integer.class, ownServiceId, ws.companyId());
-        if (ownOk == null || ownOk == 0) {
-            throw new IllegalArgumentException("Услуга не принадлежит вашему салону");
-        }
-
-        jdbc.update("""
-                DELETE FROM saas.anchor_pairs
-                WHERE workspace_id = ? AND own_service_id = ? AND comp_company_id = ?
-                """, workspaceId, ownServiceId, compCompanyId);
-
-        if (compServiceId != null && compServiceId > 0) {
-            Integer compOk = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ? AND is_active = TRUE",
-                    Integer.class, compServiceId, compCompanyId);
-            if (compOk == null || compOk == 0) {
-                throw new IllegalArgumentException("Выбранная услуга не принадлежит этому конкуренту");
+        boolean resetToAuto = compServiceId == null || compServiceId <= 0;
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            WorkspaceCtx ws = loadWorkspace(workspaceId);
+            List<Long> allowedComps = loadTrackedCompetitorIds(workspaceId, ws.companyId(), ws.totalCompetitorsLimit());
+            if (!allowedComps.contains(compCompanyId)) {
+                throw new IllegalArgumentException("Этот салон не входит в список отслеживаемых конкурентов");
             }
+            Integer ownOk = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ?",
+                    Integer.class, ownServiceId, ws.companyId());
+            if (ownOk == null || ownOk == 0) {
+                throw new IllegalArgumentException("Услуга не принадлежит вашему салону");
+            }
+
             jdbc.update("""
-                    INSERT INTO saas.anchor_pairs (workspace_id, own_service_id, comp_company_id, comp_service_id, match_score, approved)
-                    VALUES (?, ?, ?, ?, 100.0, true)
-                    """, workspaceId, ownServiceId, compCompanyId, compServiceId);
+                    DELETE FROM saas.anchor_pairs
+                    WHERE workspace_id = ? AND own_service_id = ? AND comp_company_id = ?
+                    """, workspaceId, ownServiceId, compCompanyId);
+
+            if (!resetToAuto) {
+                Integer compOk = jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ? AND is_active = TRUE",
+                        Integer.class, compServiceId, compCompanyId);
+                if (compOk == null || compOk == 0) {
+                    throw new IllegalArgumentException("Выбранная услуга не принадлежит этому конкуренту");
+                }
+                if (supportsV31Matching()) {
+                    jdbc.update("""
+                            INSERT INTO saas.anchor_pairs (workspace_id, own_service_id, comp_company_id, comp_service_id, match_score, approved, match_source, updated_at)
+                            VALUES (?, ?, ?, ?, 100.0, true, 'MANUAL', clock_timestamp())
+                            ON CONFLICT (workspace_id, own_service_id, comp_company_id) DO UPDATE
+                            SET comp_service_id = EXCLUDED.comp_service_id, match_score = 100.0, approved = true, match_source = 'MANUAL', updated_at = clock_timestamp()
+                            """, workspaceId, ownServiceId, compCompanyId, compServiceId);
+                } else {
+                    jdbc.update("""
+                            INSERT INTO saas.anchor_pairs (workspace_id, own_service_id, comp_company_id, comp_service_id, match_score, approved)
+                            VALUES (?, ?, ?, ?, 100.0, true)
+                            """, workspaceId, ownServiceId, compCompanyId, compServiceId);
+                }
+            } else {
+                markRematchNeededInTx(workspaceId);
+            }
+        });
+        if (resetToAuto && matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, false);
         }
         evictWorkspace(workspaceId);
         return getServiceMatchingMatrix(workspaceId);
     }
 
+    private record StoredMatch(Long compServiceId, String source) {}
+
+    private Map<Long, Map<Long, StoredMatch>> loadAllAnchorPairs(long workspaceId) {
+        Map<Long, Map<Long, StoredMatch>> out = new LinkedHashMap<>();
+        if (supportsV31Matching()) {
+            jdbc.query("""
+                    SELECT own_service_id, comp_company_id, comp_service_id,
+                           COALESCE(match_source, CASE WHEN approved THEN 'MANUAL' ELSE 'AUTO' END) AS src
+                    FROM saas.anchor_pairs
+                    WHERE workspace_id = ?
+                    ORDER BY id ASC
+                    """, rs -> {
+                long csidVal = rs.getLong("comp_service_id");
+                Long csid = rs.wasNull() ? null : csidVal;
+                out.computeIfAbsent(rs.getLong("own_service_id"), k -> new LinkedHashMap<>())
+                        .put(rs.getLong("comp_company_id"), new StoredMatch(csid, rs.getString("src")));
+            }, workspaceId);
+        } else {
+            jdbc.query("""
+                    SELECT own_service_id, comp_company_id, comp_service_id
+                    FROM saas.anchor_pairs
+                    WHERE workspace_id = ? AND approved = TRUE AND comp_service_id IS NOT NULL
+                    ORDER BY id ASC
+                    """, rs -> {
+                long csid = rs.getLong("comp_service_id");
+                if (rs.wasNull() || csid <= 0) return;
+                out.computeIfAbsent(rs.getLong("own_service_id"), k -> new LinkedHashMap<>())
+                        .put(rs.getLong("comp_company_id"), new StoredMatch(csid, "MANUAL"));
+            }, workspaceId);
+        }
+        return out;
+    }
+
     /**
-     * Determines whether a pricing table cell (own service x competitor) should fall back
-     * to automatic matching via {@link ServiceNameMatcher}.
+     * Legacy helper preserved for backward-compatible unit tests.
      * <ul>
      *   <li>If the workspace has no explicit service rows, auto-match is always enabled.</li>
      *   <li>If a manual pair exists for this (ownService, competitor), never override it.</li>
@@ -1723,20 +1887,6 @@ public class CabinetAnalyticsService {
         if (manualForOwn != null && manualForOwn.containsKey(compCompanyId)) return false;
         return (manualForOwn == null || manualForOwn.isEmpty())
                 || (manualConfiguredCompIds == null || !manualConfiguredCompIds.contains(compCompanyId));
-    }
-
-    private Map<Long, Map<Long, Long>> loadManualAnchorPairs(long workspaceId) {
-        Map<Long, Map<Long, Long>> out = new LinkedHashMap<>();
-        jdbc.query("""
-                SELECT own_service_id, comp_company_id, comp_service_id
-                FROM saas.anchor_pairs
-                WHERE workspace_id = ? AND approved = TRUE
-                ORDER BY id ASC
-                """, rs -> {
-            out.computeIfAbsent(rs.getLong("own_service_id"), k -> new LinkedHashMap<>())
-                    .put(rs.getLong("comp_company_id"), rs.getLong("comp_service_id"));
-        }, workspaceId);
-        return out;
     }
 
     // =========================================================================
@@ -2209,46 +2359,51 @@ public class CabinetAnalyticsService {
         );
     }
 
-    @Transactional
     public Map<String, Object> switchTariff(long workspaceId, String tariffCode) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        TariffCatalog.TariffPlan plan = TariffCatalog.findExact(tariffCode);
-        if (plan == null) {
-            throw new IllegalArgumentException("Неизвестный тариф: " + tariffCode);
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            TariffCatalog.TariffPlan plan = TariffCatalog.findExact(tariffCode);
+            if (plan == null) {
+                throw new IllegalArgumentException("Неизвестный тариф: " + tariffCode);
+            }
+            Integer extraComp = jdbc.queryForObject(
+                    "SELECT COALESCE(extra_competitors_slots, 0) FROM saas.workspaces WHERE id = ?",
+                    Integer.class, workspaceId);
+            int maxComps = plan.competitorsLimit() + (extraComp == null ? 0 : extraComp);
+            Timestamp paidUntil = Timestamp.from(Instant.now().plusSeconds(30L * 86400));
+            jdbc.update("""
+                    UPDATE saas.workspaces
+                    SET tariff_code = ?, status = 'ACTIVE', auto_renew = true, paid_until = ?, updated_at = clock_timestamp()
+                    WHERE id = ?
+                    """, plan.code(), paidUntil, workspaceId);
+            // Trim excess active competitors & services on downgrade so PDF and Cabinet stay consistent
+            jdbc.update("""
+                    UPDATE saas.tracked_salons SET is_active = FALSE
+                    WHERE id IN (
+                        SELECT id FROM saas.tracked_salons
+                        WHERE workspace_id = ? AND role = 'COMPETITOR' AND is_active = TRUE
+                        ORDER BY sort_order ASC, id ASC
+                        OFFSET ?
+                    )
+                    """, workspaceId, maxComps);
+            jdbc.update("""
+                    UPDATE saas.tracked_services SET is_active = FALSE
+                    WHERE id IN (
+                        SELECT id FROM saas.tracked_services
+                        WHERE workspace_id = ? AND is_active = TRUE
+                        ORDER BY sort_order ASC, id ASC
+                        OFFSET ?
+                    )
+                    """, workspaceId, plan.servicesLimit());
+            jdbc.update("""
+                    INSERT INTO saas.addon_orders (workspace_id, addon_code, addon_title, price_rub, status)
+                    VALUES (?, ?, ?, ?, 'PAID')
+                    """, workspaceId, "tariff_" + plan.code(), "Тариф «" + plan.nameRu() + "» (1 месяц)", plan.priceRubMonth());
+            markRematchNeededInTx(workspaceId);
+        });
+        if (matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, false);
         }
-        Integer extraComp = jdbc.queryForObject(
-                "SELECT COALESCE(extra_competitors_slots, 0) FROM saas.workspaces WHERE id = ?",
-                Integer.class, workspaceId);
-        int maxComps = plan.competitorsLimit() + (extraComp == null ? 0 : extraComp);
-        Timestamp paidUntil = Timestamp.from(Instant.now().plusSeconds(30L * 86400));
-        jdbc.update("""
-                UPDATE saas.workspaces
-                SET tariff_code = ?, status = 'ACTIVE', auto_renew = true, paid_until = ?, updated_at = clock_timestamp()
-                WHERE id = ?
-                """, plan.code(), paidUntil, workspaceId);
-        // Trim excess active competitors & services on downgrade so PDF and Cabinet stay consistent
-        jdbc.update("""
-                UPDATE saas.tracked_salons SET is_active = FALSE
-                WHERE id IN (
-                    SELECT id FROM saas.tracked_salons
-                    WHERE workspace_id = ? AND role = 'COMPETITOR' AND is_active = TRUE
-                    ORDER BY sort_order ASC, id ASC
-                    OFFSET ?
-                )
-                """, workspaceId, maxComps);
-        jdbc.update("""
-                UPDATE saas.tracked_services SET is_active = FALSE
-                WHERE id IN (
-                    SELECT id FROM saas.tracked_services
-                    WHERE workspace_id = ? AND is_active = TRUE
-                    ORDER BY sort_order ASC, id ASC
-                    OFFSET ?
-                )
-                """, workspaceId, plan.servicesLimit());
-        jdbc.update("""
-                INSERT INTO saas.addon_orders (workspace_id, addon_code, addon_title, price_rub, status)
-                VALUES (?, ?, ?, ?, 'PAID')
-                """, workspaceId, "tariff_" + plan.code(), "Тариф «" + plan.nameRu() + "» (1 месяц)", plan.priceRubMonth());
         evictWorkspace(workspaceId);
         return getBilling(workspaceId);
     }

@@ -2,9 +2,12 @@ package ru.pixie.cabinet.service;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import ru.pixie.cabinet.model.TariffCatalog;
 import ru.pixie.cabinet.security.CabinetPrincipal;
 
@@ -22,11 +25,20 @@ public class WorkspaceProvisionService {
     private static final List<Long> SHOWCASE_IDS = List.of(302904L, 296454L, 309148L, 236838L, 198091L);
 
     private final JdbcTemplate jdbc;
+    private final PixieCoreMatchingClient matchingClient;
+    private final TransactionTemplate txTemplate;
     private final SecureRandom random = new SecureRandom();
     private volatile Boolean ownServiceIdSupported;
 
-    public WorkspaceProvisionService(JdbcTemplate jdbc) {
+    @Autowired
+    public WorkspaceProvisionService(
+            JdbcTemplate jdbc,
+            @Autowired(required = false) PixieCoreMatchingClient matchingClient,
+            @Autowired(required = false) PlatformTransactionManager txManager
+    ) {
         this.jdbc = jdbc;
+        this.matchingClient = matchingClient;
+        this.txTemplate = txManager != null ? new TransactionTemplate(txManager) : null;
     }
 
     private boolean supportsOwnServiceId() {
@@ -100,8 +112,24 @@ public class WorkspaceProvisionService {
         });
     }
 
-    @Transactional
     public CabinetPrincipal provisionOrGetForCompany(
+            long companyId,
+            String displayName,
+            Long telegramChatId,
+            String telegramUsername
+    ) {
+        ProvisionOutcomeInternal outcome = txTemplate != null
+                ? txTemplate.execute(st -> provisionOrGetInTx(companyId, displayName, telegramChatId, telegramUsername))
+                : provisionOrGetInTx(companyId, displayName, telegramChatId, telegramUsername);
+        if (outcome != null && matchingClient != null && outcome.created()) {
+            matchingClient.requestRematch(outcome.principal().workspaceId(), true);
+        }
+        return outcome == null ? null : outcome.principal();
+    }
+
+    private record ProvisionOutcomeInternal(CabinetPrincipal principal, boolean created) {}
+
+    private ProvisionOutcomeInternal provisionOrGetInTx(
             long companyId,
             String displayName,
             Long telegramChatId,
@@ -151,6 +179,7 @@ public class WorkspaceProvisionService {
                 rs -> rs.next() ? rs.getLong("id") : null,
                 companyId
         );
+        boolean created = false;
         if (workspaceId == null) {
             TariffCatalog.TariffPlan defaultPlan = TariffCatalog.resolve("rhythm");
             Timestamp paidUntil = Timestamp.from(Instant.now().plus(30, ChronoUnit.DAYS));
@@ -164,15 +193,15 @@ public class WorkspaceProvisionService {
                     RETURNING id
                     """, Long.class, userId, salonName, defaultPlan.code(), city, companyId, paidUntil);
             seedDefaultWorkspaceData(workspaceId, companyId, defaultPlan.competitorsLimit(), defaultPlan.servicesLimit(), safeTg);
+            created = true;
             log.info("Auto-provisioned real Pixie workspace #{} for company #{} ({})", workspaceId, companyId, salonName);
         } else {
             ensureMinimumDefaults(workspaceId, companyId, safeTg);
         }
 
-        return new CabinetPrincipal(userId, workspaceId, companyId, safeName, safeTg);
+        return new ProvisionOutcomeInternal(new CabinetPrincipal(userId, workspaceId, companyId, safeName, safeTg), created);
     }
 
-    @Transactional
     public CabinetPrincipal loginByTelegramUser(long telegramUserId, String firstName, String lastName, String username, Long preferredCompanyId) {
         String fullName = ((firstName == null ? "" : firstName) + " " + (lastName == null ? "" : lastName)).trim();
         if (fullName.isEmpty()) fullName = username != null ? "@" + username : "Владелец салона";
@@ -357,80 +386,7 @@ public class WorkspaceProvisionService {
                     """, workspaceId, tid, c.get("distM"), ord++);
         }
 
-        // 2. Seed up to svcLimit own services ranked by confirmed matches across selected competitors (unified v4.0 matcher)
-        List<Long> allSvcCompIds = new ArrayList<>();
-        allSvcCompIds.add(companyId);
-        allSvcCompIds.addAll(compIds);
-        String inPlaceholders = String.join(",", Collections.nCopies(allSvcCompIds.size(), "?"));
-        List<ServiceNameMatcher.Candidate> ownCands = new ArrayList<>();
-        Map<Long, List<ServiceNameMatcher.Candidate>> compAllCands = new LinkedHashMap<>();
-        for (long cid : compIds) compAllCands.put(cid, new ArrayList<>());
-
-        jdbc.query("""
-                SELECT id, company_id, name, COALESCE(category_name, '') AS category_name, canonical_code, cluster_code,
-                       CASE WHEN COALESCE(price_min, 0) > 0 AND COALESCE(price_max, 0) > COALESCE(price_min, 0)
-                            THEN (price_min + price_max) / 2.0
-                            ELSE COALESCE(NULLIF(GREATEST(price_min, 0), 0), NULLIF(GREATEST(price_max, 0), 0)) END AS mid_price
-                FROM collect.salon_services
-                WHERE company_id IN (""" + inPlaceholders + """
-                ) AND is_active = TRUE
-                  AND (COALESCE(price_min, 0) > 0 OR COALESCE(price_max, 0) > 0)
-                ORDER BY COALESCE(display_order, 9999) ASC, id ASC
-                """, rs -> {
-            long sid = rs.getLong("id");
-            long cid = rs.getLong("company_id");
-            double price = rs.getDouble("mid_price");
-            if (rs.wasNull() || price <= 0) return;
-            ServiceNameMatcher.Candidate cand = new ServiceNameMatcher.Candidate(
-                    sid,
-                    rs.getString("name"),
-                    rs.getString("category_name"),
-                    rs.getString("canonical_code"),
-                    rs.getString("cluster_code"),
-                    price
-            );
-            if (cid == companyId) {
-                ownCands.add(cand);
-            } else {
-                compAllCands.computeIfAbsent(cid, k -> new ArrayList<>()).add(cand);
-            }
-        }, allSvcCompIds.toArray());
-
-        Set<String> anchorCodes = new HashSet<>(jdbc.queryForList(
-                "SELECT DISTINCT canonical_code FROM collect.service_taxonomy WHERE COALESCE(is_anchor, FALSE) = TRUE",
-                String.class));
-        List<ServiceNameMatcher.RankedService> ranked = ServiceNameMatcher.rankOwnServices(ownCands, compAllCands, anchorCodes);
-        List<ServiceNameMatcher.RankedService> top = ServiceNameMatcher.selectDiverseTopServices(ranked, svcLimit);
-        boolean hasAnyMatched = top.stream().anyMatch(r -> r.matchedCompsCount() > 0);
-        boolean hasOwnCol = supportsOwnServiceId();
-
-        int sOrd = 1;
-        for (var r : top) {
-            if (hasAnyMatched && r.matchedCompsCount() <= 0) continue;
-            long sid = r.service().id();
-            String code = "SVC:" + sid;
-            String title = r.service().name() == null ? code : r.service().name().replaceAll("\\s+", " ").trim();
-            if (hasOwnCol) {
-                jdbc.update("""
-                        INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, own_service_id, sort_order, is_active)
-                        VALUES (?, ?, ?, ?, ?, true)
-                        ON CONFLICT (workspace_id, canonical_code) DO UPDATE
-                        SET title_ru = EXCLUDED.title_ru,
-                            own_service_id = EXCLUDED.own_service_id,
-                            sort_order = EXCLUDED.sort_order,
-                            is_active = true
-                        """, workspaceId, code, title, sid, sOrd++);
-            } else {
-                jdbc.update("""
-                        INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, sort_order, is_active)
-                        VALUES (?, ?, ?, ?, true)
-                        ON CONFLICT (workspace_id, canonical_code) DO UPDATE
-                        SET title_ru = EXCLUDED.title_ru,
-                            sort_order = EXCLUDED.sort_order,
-                            is_active = true
-                        """, workspaceId, code, title, sOrd++);
-            }
-        }
+        // 2. Service ranking & AUTO matching is owned exclusively by PixieCore (triggered right after commit)
 
         ensureMinimumDefaults(workspaceId, companyId, defaultTgRef);
     }
