@@ -23,9 +23,26 @@ public class WorkspaceProvisionService {
 
     private final JdbcTemplate jdbc;
     private final SecureRandom random = new SecureRandom();
+    private volatile Boolean ownServiceIdSupported;
 
     public WorkspaceProvisionService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
+    }
+
+    private boolean supportsOwnServiceId() {
+        Boolean cached = this.ownServiceIdSupported;
+        if (cached != null) return cached;
+        try {
+            Integer cnt = jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM information_schema.columns
+                    WHERE table_schema = 'saas' AND table_name = 'tracked_services' AND column_name = 'own_service_id'
+                    """, Integer.class);
+            boolean ok = cnt != null && cnt > 0;
+            this.ownServiceIdSupported = ok;
+            return ok;
+        } catch (Exception ex) {
+            return false;
+        }
     }
 
     public List<Map<String, Object>> listShowcaseSalons() {
@@ -146,7 +163,7 @@ public class WorkspaceProvisionService {
                     VALUES (?, ?, ?, ?, 'ACTIVE', ?, 0, 0, true, false, ?, true)
                     RETURNING id
                     """, Long.class, userId, salonName, defaultPlan.code(), city, companyId, paidUntil);
-            seedDefaultWorkspaceData(workspaceId, companyId, defaultPlan.competitorsLimit(), safeTg);
+            seedDefaultWorkspaceData(workspaceId, companyId, defaultPlan.competitorsLimit(), defaultPlan.servicesLimit(), safeTg);
             log.info("Auto-provisioned real Pixie workspace #{} for company #{} ({})", workspaceId, companyId, salonName);
         } else {
             ensureMinimumDefaults(workspaceId, companyId, safeTg);
@@ -288,7 +305,7 @@ public class WorkspaceProvisionService {
         return list.isEmpty() ? null : list.get(0);
     }
 
-    private void seedDefaultWorkspaceData(long workspaceId, long companyId, int compLimit, String defaultTgRef) {
+    private void seedDefaultWorkspaceData(long workspaceId, long companyId, int compLimit, int svcLimit, String defaultTgRef) {
         // 1. Seed own salon + top N competitors from competitive graph
         jdbc.update("""
                 INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
@@ -325,7 +342,7 @@ public class WorkspaceProvisionService {
                     """, workspaceId, tid, c.get("distM"), ord++);
         }
 
-        // 2. Seed up to 10 own services ranked by confirmed matches across selected competitors (unified v4.0 matcher)
+        // 2. Seed up to svcLimit own services ranked by confirmed matches across selected competitors (unified v4.0 matcher)
         List<Long> allSvcCompIds = new ArrayList<>();
         allSvcCompIds.add(companyId);
         allSvcCompIds.addAll(compIds);
@@ -335,19 +352,20 @@ public class WorkspaceProvisionService {
         for (long cid : compIds) compAllCands.put(cid, new ArrayList<>());
 
         jdbc.query("""
-                SELECT id, company_id, name, category_name, canonical_code, cluster_code,
-                       CASE WHEN COALESCE(price_min, 0) > 0 AND COALESCE(price_max, 0) > 0
+                SELECT id, company_id, name, COALESCE(category_name, '') AS category_name, canonical_code, cluster_code,
+                       CASE WHEN COALESCE(price_min, 0) > 0 AND COALESCE(price_max, 0) > COALESCE(price_min, 0)
                             THEN (price_min + price_max) / 2.0
-                            ELSE GREATEST(COALESCE(price_min, 0), COALESCE(price_max, 0)) END AS mid_price
+                            ELSE COALESCE(NULLIF(GREATEST(price_min, 0), 0), NULLIF(GREATEST(price_max, 0), 0)) END AS mid_price
                 FROM collect.salon_services
                 WHERE company_id IN (""" + inPlaceholders + """
                 ) AND is_active = TRUE
                   AND (COALESCE(price_min, 0) > 0 OR COALESCE(price_max, 0) > 0)
+                ORDER BY COALESCE(display_order, 9999) ASC, id ASC
                 """, rs -> {
             long sid = rs.getLong("id");
             long cid = rs.getLong("company_id");
             double price = rs.getDouble("mid_price");
-            if (price <= 0) return;
+            if (rs.wasNull() || price <= 0) return;
             ServiceNameMatcher.Candidate cand = new ServiceNameMatcher.Candidate(
                     sid,
                     rs.getString("name"),
@@ -367,22 +385,36 @@ public class WorkspaceProvisionService {
                 "SELECT DISTINCT canonical_code FROM collect.service_taxonomy WHERE COALESCE(is_anchor, FALSE) = TRUE",
                 String.class));
         List<ServiceNameMatcher.RankedService> ranked = ServiceNameMatcher.rankOwnServices(ownCands, compAllCands, anchorCodes);
-        List<ServiceNameMatcher.RankedService> top = ServiceNameMatcher.selectDiverseTopServices(ranked, 10);
+        List<ServiceNameMatcher.RankedService> top = ServiceNameMatcher.selectDiverseTopServices(ranked, svcLimit);
+        boolean hasAnyMatched = top.stream().anyMatch(r -> r.matchedCompsCount() > 0);
+        boolean hasOwnCol = supportsOwnServiceId();
 
         int sOrd = 1;
         for (var r : top) {
+            if (hasAnyMatched && r.matchedCompsCount() <= 0) continue;
             long sid = r.service().id();
             String code = "SVC:" + sid;
-            String title = r.service().name();
-            jdbc.update("""
-                    INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, own_service_id, sort_order, is_active)
-                    VALUES (?, ?, ?, ?, ?, true)
-                    ON CONFLICT (workspace_id, canonical_code) DO UPDATE
-                    SET title_ru = EXCLUDED.title_ru,
-                        own_service_id = EXCLUDED.own_service_id,
-                        sort_order = EXCLUDED.sort_order,
-                        is_active = true
-                    """, workspaceId, code, title, sid, sOrd++);
+            String title = r.service().name() == null ? code : r.service().name().replaceAll("\\s+", " ").trim();
+            if (hasOwnCol) {
+                jdbc.update("""
+                        INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, own_service_id, sort_order, is_active)
+                        VALUES (?, ?, ?, ?, ?, true)
+                        ON CONFLICT (workspace_id, canonical_code) DO UPDATE
+                        SET title_ru = EXCLUDED.title_ru,
+                            own_service_id = EXCLUDED.own_service_id,
+                            sort_order = EXCLUDED.sort_order,
+                            is_active = true
+                        """, workspaceId, code, title, sid, sOrd++);
+            } else {
+                jdbc.update("""
+                        INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, sort_order, is_active)
+                        VALUES (?, ?, ?, ?, true)
+                        ON CONFLICT (workspace_id, canonical_code) DO UPDATE
+                        SET title_ru = EXCLUDED.title_ru,
+                            sort_order = EXCLUDED.sort_order,
+                            is_active = true
+                        """, workspaceId, code, title, sOrd++);
+            }
         }
 
         ensureMinimumDefaults(workspaceId, companyId, defaultTgRef);

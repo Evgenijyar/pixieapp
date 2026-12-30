@@ -443,5 +443,44 @@ class CabinetJwtAndTariffTest {
                 java.util.List.of(cutTopBarber, cutBarber), compMap, java.util.Set.of("BARBER_HAIRCUT_MEN"));
         assertEquals(1, rankedGradeDedup.size());
         assertEquals(810L, rankedGradeDedup.get(0).service().id());
+
+        // 31. rankOwnServices must NEVER collapse distinct tiers (S/M/L), epilation methods (wax/sugar), lash volumes (1.5D/5D), or quantities (300/600)
+        var cS = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(901, "комплекс S", "", "EPIL_WAX_COMPLEX", "EPIL", 1500.0);
+        var cM = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(902, "комплекс M", "", "EPIL_WAX_COMPLEX", "EPIL", 2200.0);
+        var cL = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(903, "комплекс L", "", "EPIL_WAX_COMPLEX", "EPIL", 2800.0);
+        var waxBik = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(904, "Воск глубокое бикини", "", "EPIL_WAX_SUGAR_BIKINI", "EPIL", 1400.0);
+        var sugBik = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(905, "Шугаринг глубокое бикини", "", "EPIL_WAX_SUGAR_BIKINI", "EPIL", 1500.0);
+        var lash15 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(906, "Наращивание 1.5D", "", "LASH_EXT_VOLUME", "LASH", 2300.0);
+        var lash5 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(907, "Наращивание 5D", "", "LASH_EXT_VOLUME", "LASH", 3500.0);
+        var smas300 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(908, "SMAS-лифтинг 300 линий", "", "COSM_SMAS", "COSM", 15000.0);
+        var smas600 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(909, "SMAS-лифтинг 600 линий", "", "COSM_SMAS", "COSM", 28000.0);
+        var noCollapse = ru.pixie.cabinet.service.ServiceNameMatcher.rankOwnServices(
+                java.util.List.of(cS, cM, cL, waxBik, sugBik, lash15, lash5, smas300, smas600),
+                java.util.Map.of(), java.util.Set.of());
+        assertEquals(9, noCollapse.size());
+
+        // 32. extractMasterGrade must NOT misclassify product/procedure words as master grades
+        assertEquals(0, ru.pixie.cabinet.service.ServiceNameMatcher.extractMasterGrade("Маникюр + глянцевый топ", "Ногти"));
+        assertEquals(0, ru.pixie.cabinet.service.ServiceNameMatcher.extractMasterGrade("Профилактика старения кожи", "Косметология"));
+        assertEquals(0, ru.pixie.cabinet.service.ServiceNameMatcher.extractMasterGrade("Мастер-класс по макияжу", "Обучение"));
+        assertEquals(0, ru.pixie.cabinet.service.ServiceNameMatcher.extractMasterGrade("Базовое покрытие ногтей", "Маникюр"));
+        assertEquals(0, ru.pixie.cabinet.service.ServiceNameMatcher.extractMasterGrade("Премиум уход за лицом", "Уход"));
+        assertEquals(4, ru.pixie.cabinet.service.ServiceNameMatcher.extractMasterGrade("Мужская стрижка ТОП БАРБЕР", "Стрижки"));
+        assertEquals(3, ru.pixie.cabinet.service.ServiceNameMatcher.extractMasterGrade("Мужская стрижка ПРО БАРБЕР", "Стрижки"));
+        assertEquals(2, ru.pixie.cabinet.service.ServiceNameMatcher.extractMasterGrade("Мужская стрижка БАРБЕР", "Стрижки"));
+
+        // 33. "Микроигольчатый RF" <-> "Игольчатый РФ" (no "микромикроигольчатый" corruption) & "Лазер лобка" != "Лазер лба"
+        var micRf1 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(910, "Микроигольчатый RF лица", "Косметология", "COSM_RF", "COSM", 12000.0);
+        var micRf2 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(911, "Игольчатый РФ лица", "Косметология", "COSM_RF", "COSM", 11500.0);
+        assertEquals(911L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(micRf1, java.util.List.of(micRf2)).orElseThrow().id());
+
+        var pubis = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(912, "Фотоомоложение лобка", "Косметология", "COSM_PHOTO", "COSM", 4000.0);
+        var forehead = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(913, "Фотоомоложение лба", "Косметология", "COSM_PHOTO", "COSM", 3500.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(pubis, java.util.List.of(forehead)).isEmpty());
+
+        // 34. "11 ед" must NOT be flagged as per-unit (1 ед.), while "1 ед." IS
+        var botox11 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(914, "Диспорт 11 ед", "Инъекции", "COSM_BOTOX", "COSM", 1500.0);
+        var botox1 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(915, "Диспорт 1 ед.", "Инъекции", "COSM_BOTOX", "COSM", 140.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(botox11, java.util.List.of(botox1)).isEmpty());
     }
 }

@@ -901,7 +901,7 @@ public class CabinetAnalyticsService {
                 FROM collect.salon_services
                 WHERE company_id IN (""" + in + """
                 ) AND is_active = TRUE
-                ORDER BY COALESCE(display_order, 9999) ASC, name ASC
+                ORDER BY COALESCE(display_order, 9999) ASC, id ASC
                 """, rs -> {
             long sid = rs.getLong("id");
             long cid = rs.getLong("company_id");
@@ -1398,9 +1398,13 @@ public class CabinetAnalyticsService {
     public Map<String, Long> suggestCompetitorMatches(long workspaceId, long ownServiceId) {
         WorkspaceCtx ws = loadWorkspace(workspaceId);
         List<Long> compIds = loadTrackedCompetitorIds(ws.workspaceId(), ws.companyId(), ws.totalCompetitorsLimit());
-        List<Map<String, Object>> ownRows = jdbc.queryForList(
-                "SELECT id, name, COALESCE(category_name, '') AS cat, canonical_code, cluster_code, COALESCE(NULLIF(price_min, 0), NULLIF(price_max, 0)) AS price FROM collect.salon_services WHERE id = ? AND company_id = ?",
-                ownServiceId, ws.companyId());
+        List<Map<String, Object>> ownRows = jdbc.queryForList("""
+                SELECT id, name, COALESCE(category_name, '') AS cat, canonical_code, cluster_code,
+                       CASE WHEN COALESCE(price_min, 0) > 0 AND COALESCE(price_max, 0) > COALESCE(price_min, 0)
+                            THEN (price_min + price_max) / 2.0
+                            ELSE COALESCE(NULLIF(GREATEST(price_min, 0), 0), NULLIF(GREATEST(price_max, 0), 0)) END AS price
+                FROM collect.salon_services WHERE id = ? AND company_id = ?
+                """, ownServiceId, ws.companyId());
         if (ownRows.isEmpty() || compIds.isEmpty()) return Map.of();
 
         var o = ownRows.get(0);
@@ -1418,7 +1422,9 @@ public class CabinetAnalyticsService {
         Map<Long, List<ServiceNameMatcher.Candidate>> byCompCanonical = new HashMap<>();
         jdbc.query("""
                 SELECT id, company_id, name, COALESCE(category_name, '') AS cat, canonical_code, cluster_code,
-                       COALESCE(NULLIF(price_min, 0), NULLIF(price_max, 0)) AS price
+                       CASE WHEN COALESCE(price_min, 0) > 0 AND COALESCE(price_max, 0) > COALESCE(price_min, 0)
+                            THEN (price_min + price_max) / 2.0
+                            ELSE COALESCE(NULLIF(GREATEST(price_min, 0), 0), NULLIF(GREATEST(price_max, 0), 0)) END AS price
                 FROM collect.salon_services
                 WHERE company_id IN (""" + cIn + ") AND is_active = TRUE", rs -> {
             Double pr = getNullableDouble(rs, "price");
@@ -1499,11 +1505,13 @@ public class CabinetAnalyticsService {
 
         jdbc.query("""
                 SELECT id, company_id, name, COALESCE(category_name, '') AS cat, canonical_code, cluster_code,
-                       COALESCE(NULLIF(price_min, 0), NULLIF(price_max, 0)) AS price
+                       CASE WHEN COALESCE(price_min, 0) > 0 AND COALESCE(price_max, 0) > COALESCE(price_min, 0)
+                            THEN (price_min + price_max) / 2.0
+                            ELSE COALESCE(NULLIF(GREATEST(price_min, 0), 0), NULLIF(GREATEST(price_max, 0), 0)) END AS price
                 FROM collect.salon_services
                 WHERE company_id IN (""" + in + """
                 ) AND is_active = TRUE
-                ORDER BY COALESCE(display_order, 9999) ASC, name ASC
+                ORDER BY COALESCE(display_order, 9999) ASC, id ASC
                 """, rs -> {
             SvcItem item = new SvcItem(
                     rs.getLong("id"),
