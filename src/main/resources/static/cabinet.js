@@ -1094,13 +1094,16 @@
     serviceRowPairs.innerHTML = html;
     serviceRowSaveBtn.disabled = !selectedOwnId;
 
+    let suggestSeq = 0;
     const loadSuggestionsForOwn = async (ownId) => {
       if (!ownId) return;
+      const mySeq = ++suggestSeq;
       try {
         const sug = await api('/api/cabinet/pricing/suggest', {
           method: 'POST',
           body: JSON.stringify({ ownServiceId: Number(ownId) })
         });
+        if (mySeq !== suggestSeq) return;
         serviceRowPairs.querySelectorAll('.modal-comp-sel').forEach(sel => {
           const cid = sel.dataset.compId;
           const matchId = sug && sug[cid];
@@ -1955,7 +1958,8 @@
             `}
             <label class="field-label">Время отправки (местное время салона)</label>
             <select id="repHour">
-              ${[8,9,10,11,12,14,16,18].map(h => `<option value="${h}" ${s.reportHour === h ? 'selected' : ''}>${String(h).padStart(2,'0')}:00</option>`).join('')}
+              ${Array.from(new Set([8,9,10,11,12,14,16,18, Number.isFinite(s.reportHour) ? s.reportHour : 9])).sort((a,b) => a - b)
+                .map(h => `<option value="${h}" ${s.reportHour === h ? 'selected' : ''}>${String(h).padStart(2,'0')}:00</option>`).join('')}
             </select>
           </div>
           <div class="stack-sm">
@@ -2023,25 +2027,27 @@
     `;
 
     const saveNotif = async () => {
-      await api('/api/cabinet/notifications', {
-        method: 'PUT',
-        body: JSON.stringify({
-          reportDayOfWeek: Number(qs('repDay').value),
-          reportHour: Number(qs('repHour').value),
-          alertLowReview: qs('alRev').checked,
-          alertPriceShift: qs('alPrice').checked,
-          alertHrEvent: qs('alHr').checked,
-          alertFullBooking: qs('alFull').checked,
-          channelTelegram: true,
-          channelMax: Boolean(s.channelMax),
-          channelWhatsapp: Boolean(s.channelWhatsapp),
-          maxAccountRef: s.maxAccountRef || '',
-          whatsappAccountRef: s.whatsappAccountRef || ''
-        })
-      });
-      clearClientCache();
-      showToast('Настройки уведомлений сохранены');
-      await renderNotifications();
+      try {
+        await api('/api/cabinet/notifications', {
+          method: 'PUT',
+          body: JSON.stringify({
+            reportDayOfWeek: Number(qs('repDay').value),
+            reportHour: Number(qs('repHour').value),
+            alertLowReview: qs('alRev').checked,
+            alertPriceShift: qs('alPrice').checked,
+            alertHrEvent: qs('alHr').checked,
+            alertFullBooking: qs('alFull').checked,
+            channelTelegram: true,
+            channelMax: Boolean(s.channelMax),
+            channelWhatsapp: Boolean(s.channelWhatsapp),
+            maxAccountRef: s.maxAccountRef || '',
+            whatsappAccountRef: s.whatsappAccountRef || ''
+          })
+        });
+        clearClientCache();
+        showToast('Настройки уведомлений сохранены');
+        await renderNotifications();
+      } catch (err) { showToast(err.message || 'Не удалось сохранить настройки'); }
     };
     qs('btnSaveNotifTop').addEventListener('click', saveNotif);
     qs('btnSaveNotifBottom').addEventListener('click', saveNotif);
@@ -2080,10 +2086,12 @@
 
     mainEl.querySelectorAll('[data-del-rec]').forEach(b => {
       b.addEventListener('click', async () => {
-        await api(`/api/cabinet/recipients/${b.dataset.delRec}`, { method: 'DELETE' });
-        clearClientCache();
-        showToast('Получатель удалён');
-        await renderNotifications();
+        try {
+          await api(`/api/cabinet/recipients/${b.dataset.delRec}`, { method: 'DELETE' });
+          clearClientCache();
+          showToast('Получатель удалён');
+          await renderNotifications();
+        } catch (err) { showToast(err.message || 'Не удалось удалить получателя'); }
       });
     });
   }
@@ -2139,7 +2147,7 @@
                 <p>${esc(item.a)}</p>
                 ${item.actionSection ? `
                   <div style="margin-top:10px;">
-                    <button type="button" class="sm" onclick="window.__nav('${esc(item.actionSection)}')">${esc(item.actionLabel || 'Открыть раздел')} →</button>
+                    <button type="button" class="sm" data-nav-section="${esc(item.actionSection)}">${esc(item.actionLabel || 'Открыть раздел')} →</button>
                   </div>` : ''}
               </div>
             </details>
@@ -2155,6 +2163,9 @@
         </div>
       </div>
     `;
+    mainEl.querySelectorAll('[data-nav-section]').forEach(b => {
+      b.addEventListener('click', () => navigate(b.dataset.navSection));
+    });
     bindFaqFallbackAnimations(mainEl);
   }
 
@@ -2478,8 +2489,10 @@
 
   // --- Navigation ---
   let hasInitialNavRendered = false;
+  let navSeq = 0;
   async function navigate(section) {
     if (!section) return;
+    const mySeq = ++navSeq;
     closeDrawer();
     currentSection = section;
     pageTitleEl.textContent = SECTION_TITLES[section] || 'Кабинет';
@@ -2513,11 +2526,13 @@
     try {
       const fn = loaders[section] || renderSummary;
       await fn();
+      if (mySeq !== navSeq) return;
       initSubtabSliders(mainEl, false);
       mainEl.classList.remove('stagger-in');
       void mainEl.offsetWidth;
       mainEl.classList.add('stagger-in');
     } catch (e) {
+      if (mySeq !== navSeq) return;
       mainEl.innerHTML = `<div class="alert-error">${esc(e.message)}</div>`;
     }
   }

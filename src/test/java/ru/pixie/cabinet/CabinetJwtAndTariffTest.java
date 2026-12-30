@@ -482,5 +482,15 @@ class CabinetJwtAndTariffTest {
         var botox11 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(914, "Диспорт 11 ед", "Инъекции", "COSM_BOTOX", "COSM", 1500.0);
         var botox1 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(915, "Диспорт 1 ед.", "Инъекции", "COSM_BOTOX", "COSM", 140.0);
         assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(botox11, java.util.List.of(botox1)).isEmpty());
+
+        // 35. Brow service inside combined "Брови и ресницы" category must NOT be hijacked into LASH cluster
+        var browInCombined = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(916, "Коррекция бровей", "Брови и ресницы", "BROW_CORRECTION", "BROW", 900.0);
+        var browPure = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(917, "Коррекция бровей", "Брови", "BROW_CORRECTION", "BROW", 1000.0);
+        assertEquals(917L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(browInCombined, java.util.List.of(browPure)).orElseThrow().id());
+
+        // 36. "Стрижка бороды + окантовка" is beard-only, NOT full haircut + beard combo
+        var beardPlusEdge = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(918, "Стрижка бороды + окантовка", "Борода", "BARBER_BEARD", "BARBER", 1200.0);
+        var fullCombo = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(919, "Мужская стрижка + моделирование бороды", "Комплекс", "BARBER_COMBO", "BARBER", 2900.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(beardPlusEdge, java.util.List.of(fullCombo)).isEmpty());
     }
 }

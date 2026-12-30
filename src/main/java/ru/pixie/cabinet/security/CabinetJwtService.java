@@ -19,6 +19,7 @@ import java.util.*;
 public class CabinetJwtService {
 
     private static final Logger log = LoggerFactory.getLogger(CabinetJwtService.class);
+    public static final String JWT_ISSUER = "pixie-app";
     public static final String COOKIE_NAME = "pixie_cab_token";
     public static final String ACCESS_COOKIE_NAME = "pixie_cab_access";
     public static final String REFRESH_COOKIE_NAME = "pixie_cab_refresh";
@@ -37,7 +38,7 @@ public class CabinetJwtService {
             byte[] rnd = new byte[32];
             new SecureRandom().nextBytes(rnd);
             this.secretBytes = rnd;
-            log.info("pixie.auth.jwt-secret not configured — generated ephemeral HS256 signing key for local session");
+            log.warn("pixie.auth.jwt-secret not configured or < 32 chars — generated ephemeral HS256 signing key (set JWT_SECRET in production!)");
         }
         this.ttlSeconds = Math.max(1L, ttlHours) * 3600L;
     }
@@ -52,6 +53,7 @@ public class CabinetJwtService {
             long effectiveTtl = Math.max(60L, customTtlSeconds);
             Map<String, Object> header = Map.of("alg", "HS256", "typ", "JWT");
             Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("iss", JWT_ISSUER);
             payload.put("uid", principal.userId());
             payload.put("wid", principal.workspaceId());
             payload.put("cid", principal.companyId());
@@ -79,15 +81,29 @@ public class CabinetJwtService {
             if (!MessageDigest.isEqual(expectedSig, actualSig)) {
                 return Optional.empty();
             }
+            JsonNode hdr = mapper.readTree(Base64.getUrlDecoder().decode(parts[0]));
+            if (!"HS256".equals(hdr.path("alg").asText(""))) {
+                return Optional.empty();
+            }
             JsonNode node = mapper.readTree(Base64.getUrlDecoder().decode(parts[1]));
+            String iss = node.path("iss").asText("");
+            if (!iss.isEmpty() && !JWT_ISSUER.equals(iss)) {
+                return Optional.empty();
+            }
             long exp = node.path("exp").asLong(0);
             if (exp < Instant.now().getEpochSecond()) {
                 return Optional.empty();
             }
+            long uid = node.path("uid").asLong(0);
+            long wid = node.path("wid").asLong(0);
+            long cid = node.path("cid").asLong(0);
+            if (uid <= 0 || wid <= 0 || cid <= 0) {
+                return Optional.empty();
+            }
             return Optional.of(new CabinetPrincipal(
-                    node.path("uid").asLong(),
-                    node.path("wid").asLong(),
-                    node.path("cid").asLong(),
+                    uid,
+                    wid,
+                    cid,
                     node.path("name").asText(""),
                     node.path("tg").asText("")
             ));

@@ -62,6 +62,10 @@ public class CabinetJwtFilter extends OncePerRequestFilter {
                 || relPath.equals("/api/cabinet/auth/qr/create")
                 || relPath.equals("/api/cabinet/auth/qr/poll")
                 || relPath.equals("/api/cabinet/auth/telegram-ref/request")
+                || relPath.equals("/api/cabinet/auth/dev-login")
+                || relPath.equals("/api/cabinet/auth/telegram-widget")
+                || relPath.equals("/api/cabinet/auth/telegram-code/request")
+                || relPath.equals("/api/cabinet/auth/telegram-code/verify")
                 || relPath.equals("/auth/magic");
     }
 
@@ -136,14 +140,13 @@ public class CabinetJwtFilter extends OncePerRequestFilter {
                                 .build().toString());
                     } else {
                         String cPath = resolveCookiePath(request);
-                        // Clear invalid/revoked refresh cookie so we don't hit DB on every subsequent request
+                        // Clear invalid/revoked cookies so we don't hit DB on every subsequent request
                         response.addHeader(HttpHeaders.SET_COOKIE, ResponseCookie.from(CabinetJwtService.REFRESH_COOKIE_NAME, "")
-                                .httpOnly(true)
-                                .secure(cookieSecure)
-                                .path(cPath)
-                                .maxAge(0)
-                                .sameSite("Lax")
-                                .build().toString());
+                                .httpOnly(true).secure(cookieSecure).path(cPath).maxAge(0).sameSite("Lax").build().toString());
+                        response.addHeader(HttpHeaders.SET_COOKIE, ResponseCookie.from(CabinetJwtService.ACCESS_COOKIE_NAME, "")
+                                .httpOnly(true).secure(cookieSecure).path(cPath).maxAge(0).sameSite("Lax").build().toString());
+                        response.addHeader(HttpHeaders.SET_COOKIE, ResponseCookie.from(CabinetJwtService.COOKIE_NAME, "")
+                                .httpOnly(true).secure(cookieSecure).path(cPath).maxAge(0).sameSite("Lax").build().toString());
                     }
                 } catch (Exception ex) {
                     log.warn("Refresh session check failed gracefully: {}", ex.getMessage());
@@ -232,34 +235,37 @@ public class CabinetJwtFilter extends OncePerRequestFilter {
         }
         try {
             java.net.URI originUri = java.net.URI.create(origin.trim());
+            String originScheme = originUri.getScheme();
             String originHost = originUri.getHost();
-            if (originHost == null || originHost.isBlank()) {
+            if (originScheme == null || originHost == null || originHost.isBlank()) {
                 return true;
             }
-            String remote = req.getRemoteAddr() != null ? req.getRemoteAddr().trim() : "";
-            String expectedHostHeader = TRUSTED_PROXIES.contains(remote) ? req.getHeader("X-Forwarded-Host") : null;
-            if (expectedHostHeader == null || expectedHostHeader.isBlank()) {
-                expectedHostHeader = req.getHeader("Host");
-            }
-            if (expectedHostHeader == null || expectedHostHeader.isBlank()) {
+            int originPort = effectivePort(originScheme, originUri.getPort());
+
+            // Tomcat RemoteIpValve (forward-headers-strategy=native) normalizes scheme/serverName/serverPort from trusted proxies
+            String expectedScheme = req.getScheme();
+            String expectedHost = req.getServerName();
+            int expectedPort = effectivePort(expectedScheme, req.getServerPort());
+
+            if (expectedHost == null || expectedHost.isBlank()) {
                 return false;
             }
-            // Take first host if comma-separated, strip optional :port
-            String expectedHost = expectedHostHeader.split(",")[0].trim();
-            if (expectedHost.startsWith("[")) {
-                int endBracket = expectedHost.indexOf(']');
-                if (endBracket > 0) {
-                    expectedHost = expectedHost.substring(0, endBracket + 1);
-                }
-            } else {
-                int colon = expectedHost.indexOf(':');
-                if (colon > 0) {
-                    expectedHost = expectedHost.substring(0, colon);
-                }
+            if (!originHost.equalsIgnoreCase(expectedHost)) {
+                return true;
             }
-            return !originHost.equalsIgnoreCase(expectedHost);
+            if (expectedScheme != null && !expectedScheme.isBlank() && !originScheme.equalsIgnoreCase(expectedScheme)) {
+                return true;
+            }
+            return originPort != expectedPort;
         } catch (Exception ex) {
             return true;
         }
+    }
+
+    private static int effectivePort(String scheme, int port) {
+        if (port > 0) return port;
+        if ("https".equalsIgnoreCase(scheme)) return 443;
+        if ("http".equalsIgnoreCase(scheme)) return 80;
+        return -1;
     }
 }

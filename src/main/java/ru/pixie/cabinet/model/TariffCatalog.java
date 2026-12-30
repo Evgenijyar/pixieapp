@@ -207,12 +207,20 @@ public final class TariffCatalog {
 
     private TariffCatalog() {}
 
-    public static TariffPlan resolve(String code) {
-        if (code == null || code.isBlank()) return PLANS.get(1); // default Ритм
+    public static TariffPlan findExact(String code) {
+        if (code == null || code.isBlank()) return null;
         String c = code.trim().toLowerCase(Locale.ROOT);
         for (TariffPlan p : PLANS) {
             if (p.code().equals(c)) return p;
         }
+        return null;
+    }
+
+    public static TariffPlan resolve(String code) {
+        if (code == null || code.isBlank()) return PLANS.get(1); // default Ритм
+        TariffPlan exact = findExact(code);
+        if (exact != null) return exact;
+        String c = code.trim().toLowerCase(Locale.ROOT);
         if (c.contains("espresso") || c.contains("intern") || c.contains("start")) return PLANS.get(0);
         if (c.contains("cold") || c.contains("advisor") || c.contains("pro")) return PLANS.get(2);
         return PLANS.get(1);

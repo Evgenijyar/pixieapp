@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -93,17 +93,23 @@ try {
     showError('Ссылка для входа устарела. Запросите новую в боте Пикси или войдите по коду.');
   }
 
+  const BASE = (() => {
+    const p = location.pathname;
+    const idx = p.indexOf('/legacy');
+    return idx > 0 ? p.slice(0, idx) : '';
+  })();
+
   window.onTelegramAuth = async (user) => {
     showError('');
     try {
-      const r = await fetch('/api/cabinet/auth/telegram-widget', {
+      const r = await fetch(BASE + '/api/cabinet/auth/telegram-widget', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(user)
       });
       const d = await r.json();
       if (!r.ok) { showError(d.error || 'Ошибка входа через Telegram'); return; }
-      location.href = '/';
+      location.href = BASE + '/';
     } catch (e) {
       showError('Сетевая ошибка: ' + e.message);
     }
@@ -111,7 +117,7 @@ try {
 
   async function init() {
     try {
-      const r = await fetch('/api/cabinet/auth/config');
+      const r = await fetch(BASE + '/api/cabinet/auth/config');
       if (!r.ok) return;
       const cfg = await r.json();
       if (cfg.telegramWidgetEnabled && cfg.botUsername) {
@@ -128,9 +134,13 @@ try {
       }
       if (cfg.devLoginEnabled && Array.isArray(cfg.showcaseSalons) && cfg.showcaseSalons.length) {
         devSection.hidden = false;
-        devSelect.innerHTML = cfg.showcaseSalons.map(s =>
-          `<option value="${s.companyId}">${s.name} — ${s.address || s.city} (конкурентов: ${s.competitorsCount})</option>`
-        ).join('');
+        devSelect.textContent = '';
+        cfg.showcaseSalons.forEach(s => {
+          const opt = document.createElement('option');
+          opt.value = String(s.companyId);
+          opt.textContent = `${s.name || ''} — ${s.address || s.city || ''} (конкурентов: ${s.competitorsCount ?? 0})`;
+          devSelect.appendChild(opt);
+        });
       }
     } catch (_) {}
   }
@@ -140,7 +150,7 @@ try {
     showError('');
     try {
       const cid = devSelect && devSelect.value ? Number(devSelect.value) : null;
-      const r = await fetch('/api/cabinet/auth/telegram-code/request', {
+      const r = await fetch(BASE + '/api/cabinet/auth/telegram-code/request', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userRef: tgUserRef.value.trim(), companyId: cid })
@@ -162,14 +172,14 @@ try {
     e.preventDefault();
     showError('');
     try {
-      const r = await fetch('/api/cabinet/auth/telegram-code/verify', {
+      const r = await fetch(BASE + '/api/cabinet/auth/telegram-code/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userRef: tgUserRef.value.trim(), code: tgCodeInput.value.trim() })
       });
       const d = await r.json();
       if (!r.ok) { showError(d.error || 'Неверный код'); return; }
-      location.href = '/';
+      location.href = BASE + '/';
     } catch (ex) {
       showError('Ошибка сети: ' + ex.message);
     }
@@ -179,14 +189,14 @@ try {
     showError('');
     devBtn.disabled = true;
     try {
-      const r = await fetch('/api/cabinet/auth/dev-login', {
+      const r = await fetch(BASE + '/api/cabinet/auth/dev-login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ companyId: Number(devSelect.value) })
       });
       const d = await r.json();
       if (!r.ok) { showError(d.error || 'Не удалось войти'); devBtn.disabled = false; return; }
-      location.href = '/';
+      location.href = BASE + '/';
     } catch (ex) {
       showError('Ошибка сети: ' + ex.message);
       devBtn.disabled = false;

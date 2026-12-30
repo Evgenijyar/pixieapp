@@ -42,6 +42,7 @@ public class CabinetAuthController {
     private final CabinetSessionService sessionService;
     private final boolean cookieSecure;
     private final boolean devLoginEnabled;
+    private final boolean telegramWidgetEnabled;
     private final String botToken;
     private final String botUsername;
     private final String publicCabinetBaseUrl;
@@ -49,6 +50,7 @@ public class CabinetAuthController {
     private final String lineflowWebhookSecret;
     private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final ObjectMapper mapper = new ObjectMapper();
+    private final java.util.concurrent.Semaphore refLookupSlots = new java.util.concurrent.Semaphore(16);
 
     public CabinetAuthController(
             WorkspaceProvisionService provisionService,
@@ -56,6 +58,7 @@ public class CabinetAuthController {
             CabinetSessionService sessionService,
             @Value("${pixie.auth.cookie-secure:false}") boolean cookieSecure,
             @Value("${pixie.auth.dev-login-enabled:true}") boolean devLoginEnabled,
+            @Value("${pixie.auth.telegram-widget-enabled:false}") boolean telegramWidgetEnabled,
             @Value("${pixie.telegram.bot-token:}") String botToken,
             @Value("${pixie.telegram.bot-username:pixie_smartbot}") String botUsername,
             @Value("${pixie.cabinet.public-url:http://127.0.0.1:8082/app}") String publicCabinetBaseUrl,
@@ -67,6 +70,7 @@ public class CabinetAuthController {
         this.sessionService = sessionService;
         this.cookieSecure = cookieSecure;
         this.devLoginEnabled = devLoginEnabled;
+        this.telegramWidgetEnabled = telegramWidgetEnabled;
         this.botToken = botToken;
         this.botUsername = botUsername == null ? "pixie_smartbot" : botUsername.trim().replaceFirst("^@+", "");
         this.publicCabinetBaseUrl = (publicCabinetBaseUrl == null ? "" : publicCabinetBaseUrl.trim()).replaceAll("/+$", "");
@@ -78,7 +82,7 @@ public class CabinetAuthController {
     public Map<String, Object> authConfig() {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("botUsername", botUsername);
-        out.put("telegramWidgetEnabled", false);
+        out.put("telegramWidgetEnabled", telegramWidgetEnabled);
         out.put("qrLoginEnabled", true);
         out.put("botCodeLoginEnabled", true);
         out.put("telegramRefLoginEnabled", !lineflowBaseUrl.isBlank() && !lineflowWebhookSecret.isBlank());
@@ -244,7 +248,7 @@ public class CabinetAuthController {
             return ResponseEntity.status(429).body(Map.of("error", ex.getMessage()));
         }
 
-        if (!lineflowBaseUrl.isBlank() && !lineflowWebhookSecret.isBlank()) {
+        if (!lineflowBaseUrl.isBlank() && !lineflowWebhookSecret.isBlank() && refLookupSlots.tryAcquire()) {
             String rawRef = req.userRef().trim();
             Thread.startVirtualThread(() -> {
                 try {
@@ -274,7 +278,7 @@ public class CabinetAuthController {
                             .header("X-Webhook-Secret", lineflowWebhookSecret)
                             .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(payload)))
                             .build();
-                    HttpResponse<String> resp = httpClient.send(httpReq, HttpResponse.BodyHandlers.ofString());
+                    HttpResponse<Void> resp = httpClient.send(httpReq, HttpResponse.BodyHandlers.discarding());
                     if (resp.statusCode() >= 400) {
                         log.warn("LineFlow send-login-code returned HTTP {} for workspace={}",
                                 resp.statusCode(), hit.principal().workspaceId());
@@ -283,6 +287,8 @@ public class CabinetAuthController {
                     Thread.currentThread().interrupt();
                 } catch (Exception ex) {
                     log.warn("Failed to deliver Telegram login code via LineFlow: {}", ex.getMessage());
+                } finally {
+                    refLookupSlots.release();
                 }
             });
         }
@@ -299,14 +305,25 @@ public class CabinetAuthController {
      */
     @PostMapping("/api/cabinet/auth/telegram-widget")
     public ResponseEntity<?> telegramWidgetLogin(
-            @RequestBody Map<String, String> payload,
+            @RequestBody(required = false) Map<String, String> payload,
             HttpServletRequest request,
             HttpServletResponse response
     ) {
-        if (!jwtService.verifyTelegramLoginWidget(payload, botToken)) {
+        if (!telegramWidgetEnabled) {
+            return ResponseEntity.status(403).body(Map.of("error", "Вход через виджет Telegram отключён"));
+        }
+        if (payload == null || !jwtService.verifyTelegramLoginWidget(payload, botToken)) {
             return ResponseEntity.status(401).body(Map.of("error", "Подпись Telegram не прошла проверку"));
         }
-        long tgId = Long.parseLong(payload.get("id"));
+        long tgId;
+        try {
+            tgId = Long.parseLong(payload.getOrDefault("id", "0"));
+        } catch (NumberFormatException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Некорректный идентификатор Telegram"));
+        }
+        if (tgId <= 0) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Некорректный идентификатор Telegram"));
+        }
         Optional<CabinetPrincipal> existing = sessionService.findExistingPrincipal(tgId, null, null);
         if (existing.isEmpty()) {
             return ResponseEntity.status(403).body(Map.of("error", "Подписка для этого Telegram-аккаунта не найдена"));
@@ -350,6 +367,11 @@ public class CabinetAuthController {
         }
         if (!devLoginEnabled) {
             return verifyStandaloneBotCode(new StandaloneCodeVerifyRequest(req.code()), request, response);
+        }
+        try {
+            sessionService.enforceRefRequestRateLimit(CabinetJwtFilter.resolveClientIp(request));
+        } catch (CabinetSessionService.RateLimitExceededException ex) {
+            return ResponseEntity.status(429).body(Map.of("error", ex.getMessage()));
         }
         Optional<CabinetPrincipal> opt = provisionService.verifyTelegramLoginCode(req.userRef(), req.code());
         if (opt.isEmpty()) {
@@ -433,7 +455,7 @@ public class CabinetAuthController {
 
     private void issueSessionCookies(HttpServletRequest request, HttpServletResponse response, CabinetPrincipal principal) {
         String cPath = CabinetJwtFilter.resolveCookiePath(request);
-        try {
+        if (sessionService.supportsCabinetSessionsTable()) {
             CabinetSessionService.IssuedSession s = sessionService.createSession(
                     principal,
                     request.getHeader("User-Agent"),
@@ -449,17 +471,17 @@ public class CabinetAuthController {
             if (!"/".equals(cPath)) {
                 response.addHeader(HttpHeaders.SET_COOKIE, buildCookie(CabinetJwtService.COOKIE_NAME, "", 0, "/"));
             }
-        } catch (Exception ex) {
-            // Safe fallback ONLY if V30 table isn't migrated yet in a local environment
-            log.warn("Could not persist server-side session (falling back to stateless JWT cookie): {}", ex.getMessage());
-            String token = jwtService.issueToken(principal);
-            response.addHeader(HttpHeaders.SET_COOKIE, buildCookie(
-                    CabinetJwtService.ACCESS_COOKIE_NAME, "", 0, cPath));
-            response.addHeader(HttpHeaders.SET_COOKIE, buildCookie(
-                    CabinetJwtService.REFRESH_COOKIE_NAME, "", 0, cPath));
-            response.addHeader(HttpHeaders.SET_COOKIE, buildCookie(
-                    CabinetJwtService.COOKIE_NAME, token, jwtService.getTtlSeconds(), cPath));
+            return;
         }
+        // Fallback ONLY when V30 cabinet_sessions table genuinely does not exist in local DB
+        log.warn("saas.cabinet_sessions table absent — issuing legacy stateless JWT cookie");
+        String token = jwtService.issueToken(principal);
+        response.addHeader(HttpHeaders.SET_COOKIE, buildCookie(
+                CabinetJwtService.ACCESS_COOKIE_NAME, "", 0, cPath));
+        response.addHeader(HttpHeaders.SET_COOKIE, buildCookie(
+                CabinetJwtService.REFRESH_COOKIE_NAME, "", 0, cPath));
+        response.addHeader(HttpHeaders.SET_COOKIE, buildCookie(
+                CabinetJwtService.COOKIE_NAME, token, jwtService.getTtlSeconds(), cPath));
     }
 
     private void clearAuthCookies(HttpServletRequest request, HttpServletResponse response) {

@@ -31,14 +31,14 @@ public class WorkspaceProvisionService {
 
     private boolean supportsOwnServiceId() {
         Boolean cached = this.ownServiceIdSupported;
-        if (cached != null) return cached;
+        if (Boolean.TRUE.equals(cached)) return true;
         try {
             Integer cnt = jdbc.queryForObject("""
                     SELECT COUNT(*) FROM information_schema.columns
                     WHERE table_schema = 'saas' AND table_name = 'tracked_services' AND column_name = 'own_service_id'
                     """, Integer.class);
             boolean ok = cnt != null && cnt > 0;
-            this.ownServiceIdSupported = ok;
+            if (ok) this.ownServiceIdSupported = true;
             return ok;
         } catch (Exception ex) {
             return false;
@@ -264,15 +264,31 @@ public class WorkspaceProvisionService {
         if (userRef == null || code == null) return Optional.empty();
         String ref = userRef.trim().replaceFirst("^@", "").toLowerCase(Locale.ROOT);
         String c = code.trim();
+        // Atomic single-use consume CTE with active-user check (prevents TOCTOU replay)
         List<Map<String, Object>> rows = jdbc.query("""
-                SELECT t.id, t.workspace_id, w.company_id, COALESCE(w.owner_user_id, 0) AS uid, w.name
-                FROM saas.telegram_login_codes t
-                JOIN saas.workspaces w ON w.id = t.workspace_id
-                WHERE t.user_ref = ? AND t.code = ?
-                  AND t.used_at IS NULL AND t.expires_at > clock_timestamp()
-                ORDER BY t.id DESC LIMIT 1
+                WITH target AS (
+                    SELECT t.id
+                    FROM saas.telegram_login_codes t
+                    JOIN saas.workspaces w ON w.id = t.workspace_id
+                    LEFT JOIN saas.users u ON u.id = w.owner_user_id
+                    WHERE t.user_ref = ? AND t.code = ?
+                      AND t.used_at IS NULL AND t.expires_at > clock_timestamp()
+                      AND COALESCE(u.is_active, TRUE) = TRUE
+                    ORDER BY t.id DESC
+                    LIMIT 1
+                    FOR UPDATE OF t SKIP LOCKED
+                ),
+                consumed AS (
+                    UPDATE saas.telegram_login_codes t
+                    SET used_at = clock_timestamp()
+                    FROM target
+                    WHERE t.id = target.id AND t.used_at IS NULL
+                    RETURNING t.workspace_id
+                )
+                SELECT c.workspace_id, w.company_id, COALESCE(w.owner_user_id, 0) AS uid, w.name
+                FROM consumed c
+                JOIN saas.workspaces w ON w.id = c.workspace_id
                 """, (rs, i) -> Map.of(
-                "id", rs.getLong("id"),
                 "workspaceId", rs.getLong("workspace_id"),
                 "companyId", rs.getLong("company_id"),
                 "userId", rs.getLong("uid"),
@@ -281,7 +297,6 @@ public class WorkspaceProvisionService {
         if (rows.isEmpty()) return Optional.empty();
 
         Map<String, Object> r = rows.get(0);
-        jdbc.update("UPDATE saas.telegram_login_codes SET used_at = clock_timestamp() WHERE id = ?", r.get("id"));
         return Optional.of(new CabinetPrincipal(
                 ((Number) r.get("userId")).longValue(),
                 ((Number) r.get("workspaceId")).longValue(),

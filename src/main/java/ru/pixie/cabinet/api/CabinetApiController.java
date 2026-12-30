@@ -60,8 +60,11 @@ public class CabinetApiController {
     public ResponseEntity<?> replaceCompetitor(
             @AuthenticationPrincipal CabinetPrincipal p,
             @PathVariable("oldId") long oldId,
-            @RequestBody ReplaceCompRequest req
+            @RequestBody(required = false) ReplaceCompRequest req
     ) {
+        if (req == null || req.newCompanyId() <= 0) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Укажите нового конкурента"));
+        }
         try {
             return ResponseEntity.ok(analytics.replaceCompetitor(p.workspaceId(), oldId, req.newCompanyId()));
         } catch (IllegalArgumentException e) {
@@ -72,8 +75,11 @@ public class CabinetApiController {
     @PostMapping("/competitors")
     public ResponseEntity<?> addCompetitor(
             @AuthenticationPrincipal CabinetPrincipal p,
-            @RequestBody AddCompRequest req
+            @RequestBody(required = false) AddCompRequest req
     ) {
+        if (req == null || req.companyId() <= 0) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Укажите салон для добавления"));
+        }
         try {
             return ResponseEntity.ok(analytics.addCompetitor(p.workspaceId(), req.companyId()));
         } catch (IllegalArgumentException e) {
@@ -190,8 +196,11 @@ public class CabinetApiController {
     @PutMapping("/services")
     public ResponseEntity<?> saveServices(
             @AuthenticationPrincipal CabinetPrincipal p,
-            @RequestBody SaveServicesRequest req
+            @RequestBody(required = false) SaveServicesRequest req
     ) {
+        if (req == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Выберите хотя бы одну услугу для отслеживания"));
+        }
         try {
             return ResponseEntity.ok(analytics.saveTrackedServices(p.workspaceId(), req.canonicalCodes()));
         } catch (IllegalArgumentException e) {
@@ -245,11 +254,18 @@ public class CabinetApiController {
     }
 
     @PostMapping("/billing/tariff")
-    public Map<String, Object> switchTariff(
+    public ResponseEntity<?> switchTariff(
             @AuthenticationPrincipal CabinetPrincipal p,
-            @RequestBody SwitchTariffRequest req
+            @RequestBody(required = false) SwitchTariffRequest req
     ) {
-        return analytics.switchTariff(p.workspaceId(), req.tariffCode());
+        if (req == null || req.tariffCode() == null || req.tariffCode().isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Укажите код тарифа"));
+        }
+        try {
+            return ResponseEntity.ok(analytics.switchTariff(p.workspaceId(), req.tariffCode()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
     }
 
     @PostMapping("/billing/cancel")
@@ -291,8 +307,11 @@ public class CabinetApiController {
     @PostMapping("/recipients")
     public ResponseEntity<?> addRecipient(
             @AuthenticationPrincipal CabinetPrincipal p,
-            @RequestBody AddRecipientRequest req
+            @RequestBody(required = false) AddRecipientRequest req
     ) {
+        if (req == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Укажите получателя"));
+        }
         try {
             return ResponseEntity.ok(analytics.addRecipient(p.workspaceId(), req.channel(), req.recipientRef(), req.label()));
         } catch (IllegalArgumentException e) {

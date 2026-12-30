@@ -8,8 +8,8 @@ import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -40,7 +40,9 @@ public class CabinetSessionService {
     private static final int RATE_LIMIT_MAX_ATTEMPTS_GLOBAL = 60;
     private static final Duration RATE_LIMIT_GLOBAL_WINDOW = Duration.ofMinutes(1);
     private static final int QR_CREATE_LIMIT_PER_IP = 20;
+    private static final int QR_POLL_LIMIT_PER_IP = 180;
     private static final int REF_REQUEST_LIMIT_PER_IP = 5;
+    private static final int MAX_RATE_LIMIT_MAP_SIZE = 10_000;
     private static final Duration SECONDARY_LIMIT_WINDOW = Duration.ofMinutes(15);
 
     private static final Set<String> TRIVIAL_CODES = Set.of(
@@ -110,6 +112,42 @@ public class CabinetSessionService {
     private final ConcurrentHashMap<String, Deque<Instant>> refRequestByIp = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Instant> refCooldownByUserId = new ConcurrentHashMap<>();
     private final Deque<Instant> globalVerifyAttempts = new ArrayDeque<>();
+    private volatile Boolean cabinetSessionsTableSupported;
+
+    public boolean supportsCabinetSessionsTable() {
+        Boolean cached = this.cabinetSessionsTableSupported;
+        if (Boolean.TRUE.equals(cached)) return true;
+        try {
+            Integer cnt = jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM information_schema.tables
+                    WHERE table_schema = 'saas' AND table_name = 'cabinet_sessions'
+                    """, Integer.class);
+            boolean ok = cnt != null && cnt > 0;
+            if (ok) this.cabinetSessionsTableSupported = true;
+            return ok;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    @Scheduled(fixedDelay = 3_600_000L, initialDelay = 120_000L)
+    public void purgeExpiredAuthRecords() {
+        try {
+            int ch = jdbc.update("""
+                    DELETE FROM saas.cabinet_auth_challenges
+                    WHERE expires_at < clock_timestamp() - INTERVAL '24 hours'
+                    """);
+            int ml = jdbc.update("""
+                    DELETE FROM saas.magic_links
+                    WHERE expires_at < clock_timestamp() - INTERVAL '24 hours'
+                    """);
+            if (ch > 0 || ml > 0) {
+                log.info("Purged expired auth records: challenges={}, magicLinks={}", ch, ml);
+            }
+        } catch (Exception ex) {
+            log.debug("Skipped auth record purge: {}", ex.getMessage());
+        }
+    }
 
     public CabinetSessionService(
             JdbcTemplate jdbc,
@@ -274,12 +312,11 @@ public class CabinetSessionService {
                 workspaceId
         );
 
-        // Expire any stale PENDING codes globally and expire previous active codes for this user
+        // Expire previous active codes strictly for this user (avoids cross-tenant row locks)
         jdbc.update("""
                 UPDATE saas.cabinet_auth_challenges
                 SET status = 'EXPIRED'
-                WHERE mode = 'BOT_CODE' AND status = 'PENDING'
-                  AND (user_id = ? OR expires_at <= clock_timestamp())
+                WHERE mode = 'BOT_CODE' AND status = 'PENDING' AND user_id = ?
                 """, userId);
 
         Timestamp expiresAt = Timestamp.from(Instant.now().plus(CODE_TTL_MINUTES, ChronoUnit.MINUTES));
@@ -287,22 +324,18 @@ public class CabinetSessionService {
             String candidate = String.format("%06d", random.nextInt(1_000_000));
             if (TRIVIAL_CODES.contains(candidate)) continue;
             String challengeToken = "chl_" + randomUrlToken(18);
-            try {
-                int inserted = jdbc.update("""
-                        INSERT INTO saas.cabinet_auth_challenges (
-                            challenge_token, short_code, mode, status,
-                            user_id, workspace_id, telegram_chat_id, expires_at
-                        ) VALUES (?, ?, 'BOT_CODE', 'PENDING', ?, ?, ?, ?)
-                        ON CONFLICT (short_code) WHERE mode = 'BOT_CODE' AND status = 'PENDING' AND short_code IS NOT NULL
-                        DO NOTHING
-                        """, challengeToken, candidate, userId, workspaceId, telegramChatId, expiresAt);
-                if (inserted == 1) {
-                    String formatted = candidate.substring(0, 3) + " " + candidate.substring(3);
-                    log.info("Issued Variant 2A 6-digit login code for userId={}, workspaceId={}", userId, workspaceId);
-                    return new IssuedBotCode(candidate, formatted, CODE_TTL_MINUTES, userId, workspaceId, salonName);
-                }
-            } catch (DuplicateKeyException ignored) {
-                // Retry with a fresh random code
+            int inserted = jdbc.update("""
+                    INSERT INTO saas.cabinet_auth_challenges (
+                        challenge_token, short_code, mode, status,
+                        user_id, workspace_id, telegram_chat_id, expires_at
+                    ) VALUES (?, ?, 'BOT_CODE', 'PENDING', ?, ?, ?, ?)
+                    ON CONFLICT (short_code) WHERE mode = 'BOT_CODE' AND status = 'PENDING' AND short_code IS NOT NULL
+                    DO NOTHING
+                    """, challengeToken, candidate, userId, workspaceId, telegramChatId, expiresAt);
+            if (inserted == 1) {
+                String formatted = candidate.substring(0, 3) + " " + candidate.substring(3);
+                log.info("Issued Variant 2A 6-digit login code for userId={}, workspaceId={}", userId, workspaceId);
+                return new IssuedBotCode(candidate, formatted, CODE_TTL_MINUTES, userId, workspaceId, salonName);
             }
         }
         throw new IllegalStateException("Не удалось сгенерировать уникальный 6-значный код. Повторите попытку.");
@@ -599,7 +632,7 @@ public class CabinetSessionService {
 
     public void enforceQrPollRateLimit(String clientIp) {
         String ipKey = (clientIp == null || clientIp.isBlank()) ? "unknown" : clientIp.trim();
-        enforceSlidingBucketLimit(qrPollByIp, ipKey, 60, Duration.ofMinutes(1),
+        enforceSlidingBucketLimit(qrPollByIp, ipKey, QR_POLL_LIMIT_PER_IP, Duration.ofMinutes(1),
                 "Слишком частые запросы проверки QR-кода.");
     }
 
@@ -614,8 +647,16 @@ public class CabinetSessionService {
             }
             return prev;
         });
-        if (refCooldownByUserId.size() > 10_000) {
+        if (refCooldownByUserId.size() > MAX_RATE_LIMIT_MAP_SIZE) {
             refCooldownByUserId.entrySet().removeIf(e -> e.getValue().isBefore(cutoff));
+            if (refCooldownByUserId.size() > MAX_RATE_LIMIT_MAP_SIZE) {
+                int toDrop = refCooldownByUserId.size() - MAX_RATE_LIMIT_MAP_SIZE;
+                var it = refCooldownByUserId.keySet().iterator();
+                while (it.hasNext() && toDrop-- > 0) {
+                    it.next();
+                    it.remove();
+                }
+            }
         }
         return allowed[0];
     }
@@ -729,14 +770,27 @@ public class CabinetSessionService {
             }
             bucket.addLast(now);
         }
-        if (store.size() > 10_000) {
-            store.entrySet().removeIf(entry -> {
-                Deque<Instant> q = entry.getValue();
-                synchronized (q) {
-                    while (!q.isEmpty() && q.peekFirst().isBefore(cutoff)) q.pollFirst();
-                    return q.isEmpty();
-                }
-            });
+        if (store.size() > MAX_RATE_LIMIT_MAP_SIZE) {
+            pruneBoundedMap(store, cutoff);
+        }
+    }
+
+    private static void pruneBoundedMap(ConcurrentHashMap<String, Deque<Instant>> store, Instant cutoff) {
+        store.entrySet().removeIf(entry -> {
+            Deque<Instant> q = entry.getValue();
+            synchronized (q) {
+                while (!q.isEmpty() && q.peekFirst().isBefore(cutoff)) q.pollFirst();
+                return q.isEmpty();
+            }
+        });
+        // Hard cap against distributed IP floods exhausting -Xmx256m heap
+        if (store.size() > MAX_RATE_LIMIT_MAP_SIZE) {
+            int toDrop = store.size() - MAX_RATE_LIMIT_MAP_SIZE;
+            var it = store.keySet().iterator();
+            while (it.hasNext() && toDrop-- > 0) {
+                it.next();
+                it.remove();
+            }
         }
     }
 
@@ -772,15 +826,8 @@ public class CabinetSessionService {
             globalVerifyAttempts.addLast(now);
         }
 
-        // Safely prune only expired IP buckets instead of clearing active rate limits
-        if (verifyAttemptsByIp.size() > 10_000) {
-            verifyAttemptsByIp.entrySet().removeIf(entry -> {
-                Deque<Instant> q = entry.getValue();
-                synchronized (q) {
-                    while (!q.isEmpty() && q.peekFirst().isBefore(ipCutoff)) q.pollFirst();
-                    return q.isEmpty();
-                }
-            });
+        if (verifyAttemptsByIp.size() > MAX_RATE_LIMIT_MAP_SIZE) {
+            pruneBoundedMap(verifyAttemptsByIp, ipCutoff);
         }
     }
 

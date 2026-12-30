@@ -32,7 +32,9 @@ public class CabinetAnalyticsService {
     private static final String[] DOW_RU = {"", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"};
     private static final long CACHE_TTL_MS = 120_000L;
     private static final long TAXONOMY_TTL_MS = 600_000L;
-    private static final int MAX_CACHE_ENTRIES = 2000;
+    private static final int MAX_CACHE_ENTRIES = 200;
+    private static final int MAX_WORKSPACE_GEN_ENTRIES = 5_000;
+    private static final long PDF_GEN_COOLDOWN_MS = 30_000L;
 
     private record CacheEntry(long expiresAtMs, long insertedAtMs, Map<String, Object> payload) {}
     private record TaxonomySnapshot(long expiresAtMs, Map<String, String> titles, Map<String, String> clusters, Set<String> anchorCodes) {}
@@ -40,6 +42,8 @@ public class CabinetAnalyticsService {
     private final java.util.concurrent.ConcurrentHashMap<String, CacheEntry> sectionCache = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Map<String, Object>>> inFlight = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<Long, java.util.concurrent.atomic.AtomicLong> workspaceGen = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<Long, Long> pdfLastRequestedAt = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Set<Long> pdfInFlightWorkspaces = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.concurrent.atomic.AtomicBoolean pruning = new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile TaxonomySnapshot taxonomyCache;
     private final Object taxonomyLock = new Object();
@@ -67,10 +71,15 @@ public class CabinetAnalyticsService {
         var prev = inFlight.putIfAbsent(key, promise);
         if (prev != null) {
             try {
-                return prev.join();
-            } catch (java.util.concurrent.CompletionException ce) {
-                if (ce.getCause() instanceof RuntimeException re) throw re;
-                throw new IllegalStateException(ce.getCause());
+                return prev.get(30L, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (java.util.concurrent.ExecutionException ee) {
+                if (ee.getCause() instanceof RuntimeException re) throw re;
+                throw new IllegalStateException(ee.getCause());
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Запрос прерван", ie);
+            } catch (java.util.concurrent.TimeoutException te) {
+                throw new IllegalStateException("Превышено время ожидания загрузки раздела", te);
             }
         }
         long genBefore = currentWorkspaceGen(workspaceId);
@@ -117,6 +126,14 @@ public class CabinetAnalyticsService {
     public void evictWorkspace(long workspaceId) {
         Runnable clear = () -> {
             workspaceGen.computeIfAbsent(workspaceId, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+            if (workspaceGen.size() > MAX_WORKSPACE_GEN_ENTRIES) {
+                int drop = workspaceGen.size() - MAX_WORKSPACE_GEN_ENTRIES;
+                var it = workspaceGen.keySet().iterator();
+                while (it.hasNext() && drop-- > 0) {
+                    Long k = it.next();
+                    if (!k.equals(workspaceId)) it.remove();
+                }
+            }
             String prefix = workspaceId + ":";
             sectionCache.keySet().removeIf(k -> k.startsWith(prefix));
             inFlight.keySet().removeIf(k -> k.startsWith(prefix));
@@ -144,21 +161,21 @@ public class CabinetAnalyticsService {
     }
 
     private boolean supportsOwnServiceId() {
-        Boolean v = hasOwnServiceIdCol;
-        if (v == null) {
-            v = hasColumn("tracked_services", "own_service_id");
-            hasOwnServiceIdCol = v;
-        }
-        return v;
+        if (Boolean.TRUE.equals(hasOwnServiceIdCol)) return true;
+        boolean ok = hasColumn("tracked_services", "own_service_id");
+        if (ok) hasOwnServiceIdCol = true;
+        return ok;
     }
 
     private boolean supportsNotifTimezone() {
-        Boolean v = hasNotifTimezoneCol;
-        if (v == null) {
-            v = hasColumn("notification_settings", "timezone");
-            hasNotifTimezoneCol = v;
-        }
-        return v;
+        if (Boolean.TRUE.equals(hasNotifTimezoneCol)) return true;
+        boolean ok = hasColumn("notification_settings", "timezone");
+        if (ok) hasNotifTimezoneCol = true;
+        return ok;
+    }
+
+    private static String escapeLike(String raw) {
+        return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 
     private TaxonomySnapshot loadServiceTaxonomy() {
@@ -719,7 +736,7 @@ public class CabinetAnalyticsService {
         Set<Long> already = new HashSet<>(loadTrackedCompetitorIds(ws.workspaceId(), ws.companyId(), 50));
         already.add(ws.companyId());
 
-        String like = "%" + q.toLowerCase(Locale.ROOT) + "%";
+        String like = "%" + escapeLike(q.toLowerCase(Locale.ROOT)) + "%";
         List<Map<String, Object>> rows;
         if (dominantCluster != null) {
             rows = jdbc.query("""
@@ -728,7 +745,7 @@ public class CabinetAnalyticsService {
                     WHERE LOWER(TRIM(c.city)) = LOWER(TRIM(?))
                       AND c.is_active = TRUE
                       AND c.id <> ?
-                      AND (LOWER(c.name) LIKE ? OR LOWER(COALESCE(c.address, '')) LIKE ?)
+                      AND (LOWER(c.name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(c.address, '')) LIKE ? ESCAPE '\\')
                       AND EXISTS (
                           SELECT 1 FROM collect.salon_services s
                           WHERE s.company_id = c.id AND s.is_active = TRUE AND s.cluster_code = ?
@@ -753,7 +770,7 @@ public class CabinetAnalyticsService {
                     WHERE LOWER(TRIM(c.city)) = LOWER(TRIM(?))
                       AND c.is_active = TRUE
                       AND c.id <> ?
-                      AND (LOWER(c.name) LIKE ? OR LOWER(COALESCE(c.address, '')) LIKE ?)
+                      AND (LOWER(c.name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(c.address, '')) LIKE ? ESCAPE '\\')
                     ORDER BY COALESCE(c.yandex_review_count, 0) + COALESCE(c.two_gis_review_count, 0) DESC
                     LIMIT 15
                     """, (rs, i) -> {
@@ -1074,6 +1091,7 @@ public class CabinetAnalyticsService {
                     "fromPrice", minP,
                     "toPrice", maxP,
                     "compsCount", cVals.size(),
+                    "matchMode", manualForOwn.isEmpty() ? "AUTO" : "MANUAL",
                     "pairs", pairs
             ));
         }
@@ -1238,6 +1256,7 @@ public class CabinetAnalyticsService {
 
     @Transactional
     public Map<String, Object> saveServiceComparisonRow(long workspaceId, long ownServiceId, Map<Long, Long> competitorPairs) {
+        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
         WorkspaceCtx ws = loadWorkspace(workspaceId);
         Integer ownOk = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ?",
@@ -1245,8 +1264,9 @@ public class CabinetAnalyticsService {
         if (ownOk == null || ownOk == 0) {
             throw new IllegalArgumentException("Услуга не принадлежит вашему салону");
         }
-
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+        if (competitorPairs != null && competitorPairs.size() > 30) {
+            throw new IllegalArgumentException("Слишком много пар сопоставления (максимум 30)");
+        }
 
         // If this is the first manual edit, materialize the current displayed rows into saas.tracked_services & saas.anchor_pairs
         materializeInitialServiceRowsIfEmpty(workspaceId);
@@ -1293,31 +1313,41 @@ public class CabinetAnalyticsService {
 
         if (isNewRow) {
             String svcName = jdbc.queryForObject("SELECT name FROM collect.salon_services WHERE id = ?", String.class, ownServiceId);
+            String safeName = svcName == null ? rowKey : svcName.replaceAll("\\s+", " ").trim();
             if (hasOwnCol) {
-                jdbc.update("""
-                        INSERT INTO saas.tracked_services (workspace_id, canonical_code, own_service_id, title_ru, sort_order, is_active)
-                        VALUES (?, ?, ?, ?, ?, true)
-                        ON CONFLICT (workspace_id, canonical_code) DO UPDATE
-                        SET is_active = true, own_service_id = EXCLUDED.own_service_id, title_ru = EXCLUDED.title_ru
-                        """, workspaceId, rowKey, ownServiceId, svcName == null ? rowKey : svcName, existingOwnIds.size() + 1);
+                // Re-activate existing row by own_service_id first so V30 partial unique index never throws 500
+                int reactivated = jdbc.update("""
+                        UPDATE saas.tracked_services
+                        SET is_active = true, title_ru = ?, sort_order = ?
+                        WHERE workspace_id = ? AND own_service_id = ?
+                        """, safeName, existingOwnIds.size() + 1, workspaceId, ownServiceId);
+                if (reactivated == 0) {
+                    jdbc.update("""
+                            INSERT INTO saas.tracked_services (workspace_id, canonical_code, own_service_id, title_ru, sort_order, is_active)
+                            VALUES (?, ?, ?, ?, ?, true)
+                            ON CONFLICT (workspace_id, canonical_code) DO UPDATE
+                            SET is_active = true, own_service_id = EXCLUDED.own_service_id, title_ru = EXCLUDED.title_ru
+                            """, workspaceId, rowKey, ownServiceId, safeName, existingOwnIds.size() + 1);
+                }
             } else {
                 jdbc.update("""
                         INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, sort_order, is_active)
                         VALUES (?, ?, ?, ?, true)
                         ON CONFLICT (workspace_id, canonical_code) DO UPDATE SET is_active = true, title_ru = EXCLUDED.title_ru
-                        """, workspaceId, rowKey, svcName == null ? rowKey : svcName, existingOwnIds.size() + 1);
+                        """, workspaceId, rowKey, safeName, existingOwnIds.size() + 1);
             }
         }
 
-        // Replace pairs for this ownServiceId across tracked competitors
+        // Replace pairs for this ownServiceId strictly across tracked competitors
+        Set<Long> allowedCompIds = new HashSet<>(loadTrackedCompetitorIds(workspaceId, ws.companyId(), ws.totalCompetitorsLimit()));
         jdbc.update("DELETE FROM saas.anchor_pairs WHERE workspace_id = ? AND own_service_id = ?", workspaceId, ownServiceId);
         if (competitorPairs != null) {
             for (var e : competitorPairs.entrySet()) {
                 Long compCid = e.getKey();
                 Long compSid = e.getValue();
-                if (compCid == null || compSid == null || compSid <= 0) continue;
+                if (compCid == null || compSid == null || compSid <= 0 || !allowedCompIds.contains(compCid)) continue;
                 Integer ok = jdbc.queryForObject(
-                        "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ?",
+                        "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ? AND is_active = TRUE",
                         Integer.class, compSid, compCid);
                 if (ok != null && ok > 0) {
                     jdbc.update("""
@@ -1334,6 +1364,7 @@ public class CabinetAnalyticsService {
 
     @Transactional
     public Map<String, Object> removeServiceComparisonRow(long workspaceId, long ownServiceId) {
+        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
         materializeInitialServiceRowsIfEmpty(workspaceId);
         if (supportsOwnServiceId()) {
             jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ? AND (own_service_id = ? OR canonical_code = ?)",
@@ -1454,8 +1485,16 @@ public class CabinetAnalyticsService {
 
     @Transactional
     public Map<String, Object> saveTrackedServices(long workspaceId, List<String> canonicalCodes) {
+        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+        WorkspaceCtx ws = loadWorkspace(workspaceId);
+        int svcLimit = ws.plan().servicesLimit();
         List<String> clean = canonicalCodes == null ? List.of()
-                : canonicalCodes.stream().filter(s -> s != null && !s.isBlank()).distinct().limit(10).toList();
+                : canonicalCodes.stream()
+                .filter(s -> s != null && !s.isBlank() && s.trim().length() <= 80)
+                .map(String::trim)
+                .distinct()
+                .limit(svcLimit)
+                .toList();
         if (clean.isEmpty()) {
             throw new IllegalArgumentException("Выберите хотя бы одну услугу для отслеживания");
         }
@@ -1626,7 +1665,12 @@ public class CabinetAnalyticsService {
 
     @Transactional
     public Map<String, Object> saveServiceMatch(long workspaceId, long ownServiceId, long compCompanyId, Long compServiceId) {
+        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
         WorkspaceCtx ws = loadWorkspace(workspaceId);
+        List<Long> allowedComps = loadTrackedCompetitorIds(workspaceId, ws.companyId(), ws.totalCompetitorsLimit());
+        if (!allowedComps.contains(compCompanyId)) {
+            throw new IllegalArgumentException("Этот салон не входит в список отслеживаемых конкурентов");
+        }
         Integer ownOk = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ?",
                 Integer.class, ownServiceId, ws.companyId());
@@ -1641,7 +1685,7 @@ public class CabinetAnalyticsService {
 
         if (compServiceId != null && compServiceId > 0) {
             Integer compOk = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ?",
+                    "SELECT COUNT(*) FROM collect.salon_services WHERE id = ? AND company_id = ? AND is_active = TRUE",
                     Integer.class, compServiceId, compCompanyId);
             if (compOk == null || compOk == 0) {
                 throw new IllegalArgumentException("Выбранная услуга не принадлежит этому конкуренту");
@@ -1891,7 +1935,7 @@ public class CabinetAnalyticsService {
                 SELECT source, rating, author, text, reply_text, published_at
                 FROM collect.map_reviews
                 WHERE company_id = ?
-                """ + (unansweredOnly ? " AND rating <= 3 AND (reply_text IS NULL OR TRIM(reply_text) = '') " : "") + """
+                """ + (unansweredOnly ? " AND (reply_text IS NULL OR TRIM(reply_text) = '') " : "") + """
                 ORDER BY published_at DESC NULLS LAST
                 LIMIT 30
                 """;
@@ -2020,6 +2064,18 @@ public class CabinetAnalyticsService {
 
     public Map<String, Object> generateFreshPdfViaCore(long workspaceId) {
         loadWorkspace(workspaceId);
+        long nowMs = System.currentTimeMillis();
+        Long lastMs = pdfLastRequestedAt.get(workspaceId);
+        if (lastMs != null && (nowMs - lastMs) < PDF_GEN_COOLDOWN_MS) {
+            throw new IllegalStateException("Отчёт уже формируется или недавно был создан — подождите несколько секунд.");
+        }
+        if (!pdfInFlightWorkspaces.add(workspaceId)) {
+            throw new IllegalStateException("Отчёт для вашего салона уже формируется — дождитесь завершения.");
+        }
+        pdfLastRequestedAt.put(workspaceId, nowMs);
+        if (pdfLastRequestedAt.size() > MAX_WORKSPACE_GEN_ENTRIES) {
+            pdfLastRequestedAt.entrySet().removeIf(e -> (nowMs - e.getValue()) > PDF_GEN_COOLDOWN_MS * 4);
+        }
         try {
             Integer existingCnt = jdbc.queryForObject(
                     "SELECT COUNT(*) FROM saas.report_archive WHERE workspace_id = ?",
@@ -2029,7 +2085,7 @@ public class CabinetAnalyticsService {
             String prepBody = mapper.writeValueAsString(Map.of(
                     "isFirstReport", isFirst,
                     "useLlm", true,
-                    "idempotencyKey", "cab_" + workspaceId + "_" + System.currentTimeMillis()
+                    "idempotencyKey", "cab_" + workspaceId + "_" + (nowMs / PDF_GEN_COOLDOWN_MS)
             ));
             HttpRequest prepReq = HttpRequest.newBuilder()
                     .uri(URI.create(pixieCoreUrl + "/api/integration/v1/workspaces/" + workspaceId + "/reports/prepare"))
@@ -2047,18 +2103,30 @@ public class CabinetAnalyticsService {
             if (jobId.isBlank()) {
                 throw new IllegalStateException("PixieCore не вернул jobId");
             }
+            String encodedJobId = java.net.URLEncoder.encode(jobId, java.nio.charset.StandardCharsets.UTF_8);
 
             long deadline = System.currentTimeMillis() + 150_000L;
+            int consecutiveErrors = 0;
             while (System.currentTimeMillis() < deadline) {
                 Thread.sleep(1500L);
                 HttpRequest pollReq = HttpRequest.newBuilder()
-                        .uri(URI.create(pixieCoreUrl + "/api/integration/v1/content-jobs/" + jobId))
+                        .uri(URI.create(pixieCoreUrl + "/api/integration/v1/content-jobs/" + encodedJobId))
                         .header("X-Pixie-Api-Key", integrationApiKey)
                         .timeout(Duration.ofSeconds(15))
                         .GET()
                         .build();
                 HttpResponse<String> pollResp = http.send(pollReq, HttpResponse.BodyHandlers.ofString());
-                if (pollResp.statusCode() != 200) continue;
+                int stCode = pollResp.statusCode();
+                if (stCode == 401 || stCode == 403 || stCode == 404) {
+                    throw new IllegalStateException("PixieCore вернул HTTP " + stCode + " при проверке задачи");
+                }
+                if (stCode != 200) {
+                    if (++consecutiveErrors >= 5) {
+                        throw new IllegalStateException("PixieCore недоступен (HTTP " + stCode + ")");
+                    }
+                    continue;
+                }
+                consecutiveErrors = 0;
                 JsonNode jobNode = mapper.readTree(pollResp.body());
                 String st = jobNode.path("status").asText("");
                 if ("READY".equalsIgnoreCase(st)) {
@@ -2083,12 +2151,14 @@ public class CabinetAnalyticsService {
         } catch (Exception e) {
             log.warn("Failed to generate workspace PDF via Pixie Core: {}", e.getMessage());
             throw new IllegalStateException("Не удалось сформировать PDF-отчёт: " + e.getMessage());
+        } finally {
+            pdfInFlightWorkspaces.remove(workspaceId);
         }
     }
 
     public Map<String, Object> getOrGenerateLatestReportPdf(long workspaceId) {
         List<Long> latestIds = jdbc.query(
-                "SELECT id FROM saas.report_archive WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1",
+                "SELECT id FROM saas.report_archive WHERE workspace_id = ? AND pdf_bytes IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
                 (rs, i) -> rs.getLong("id"), workspaceId);
         if (!latestIds.isEmpty()) {
             return getReportPdf(workspaceId, latestIds.get(0));
@@ -2141,13 +2211,40 @@ public class CabinetAnalyticsService {
 
     @Transactional
     public Map<String, Object> switchTariff(long workspaceId, String tariffCode) {
-        TariffCatalog.TariffPlan plan = TariffCatalog.resolve(tariffCode);
+        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+        TariffCatalog.TariffPlan plan = TariffCatalog.findExact(tariffCode);
+        if (plan == null) {
+            throw new IllegalArgumentException("Неизвестный тариф: " + tariffCode);
+        }
+        Integer extraComp = jdbc.queryForObject(
+                "SELECT COALESCE(extra_competitors_slots, 0) FROM saas.workspaces WHERE id = ?",
+                Integer.class, workspaceId);
+        int maxComps = plan.competitorsLimit() + (extraComp == null ? 0 : extraComp);
         Timestamp paidUntil = Timestamp.from(Instant.now().plusSeconds(30L * 86400));
         jdbc.update("""
                 UPDATE saas.workspaces
                 SET tariff_code = ?, status = 'ACTIVE', auto_renew = true, paid_until = ?, updated_at = clock_timestamp()
                 WHERE id = ?
                 """, plan.code(), paidUntil, workspaceId);
+        // Trim excess active competitors & services on downgrade so PDF and Cabinet stay consistent
+        jdbc.update("""
+                UPDATE saas.tracked_salons SET is_active = FALSE
+                WHERE id IN (
+                    SELECT id FROM saas.tracked_salons
+                    WHERE workspace_id = ? AND role = 'COMPETITOR' AND is_active = TRUE
+                    ORDER BY sort_order ASC, id ASC
+                    OFFSET ?
+                )
+                """, workspaceId, maxComps);
+        jdbc.update("""
+                UPDATE saas.tracked_services SET is_active = FALSE
+                WHERE id IN (
+                    SELECT id FROM saas.tracked_services
+                    WHERE workspace_id = ? AND is_active = TRUE
+                    ORDER BY sort_order ASC, id ASC
+                    OFFSET ?
+                )
+                """, workspaceId, plan.servicesLimit());
         jdbc.update("""
                 INSERT INTO saas.addon_orders (workspace_id, addon_code, addon_title, price_rub, status)
                 VALUES (?, ?, ?, ?, 'PAID')
@@ -2189,10 +2286,11 @@ public class CabinetAnalyticsService {
 
         if (addon.options() != null && !addon.options().isEmpty()) {
             TariffCatalog.AddonOption opt = TariffCatalog.findAddonOption(addon, optionKey);
-            if (opt != null) {
-                finalPrice = opt.priceRub();
-                finalTitle = addon.title() + " — " + opt.label();
+            if (opt == null) {
+                throw new IllegalArgumentException("Неизвестный вариант опции: " + optionKey);
             }
+            finalPrice = opt.priceRub();
+            finalTitle = addon.title() + " — " + opt.label();
         }
         if (addon.requiresSalonPick()) {
             String resolvedSalon = null;
@@ -2395,10 +2493,15 @@ public class CabinetAnalyticsService {
 
     @Transactional
     public Map<String, Object> addRecipient(long workspaceId, String channel, String ref, String label) {
+        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
         WorkspaceCtx ws = loadWorkspace(workspaceId);
         String ch = (channel == null ? "TELEGRAM" : channel.trim().toUpperCase(Locale.ROOT));
         if (!List.of("TELEGRAM", "MAX", "WHATSAPP").contains(ch)) ch = "TELEGRAM";
         if (ref == null || ref.isBlank()) throw new IllegalArgumentException("Укажите контакт получателя");
+        String trimmedRef = ref.trim();
+        String trimmedLabel = label == null ? "" : label.trim();
+        if (trimmedRef.length() > 160) throw new IllegalArgumentException("Контакт получателя слишком длинный (максимум 160 символов)");
+        if (trimmedLabel.length() > 120) throw new IllegalArgumentException("Подпись получателя слишком длинная (максимум 120 символов)");
         Integer cnt = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM saas.workspace_recipients WHERE workspace_id = ? AND is_active = TRUE",
                 Integer.class, workspaceId);
@@ -2410,7 +2513,7 @@ public class CabinetAnalyticsService {
                 INSERT INTO saas.workspace_recipients (workspace_id, channel, recipient_ref, label, is_active)
                 VALUES (?, ?, ?, ?, true)
                 ON CONFLICT (workspace_id, channel, recipient_ref) DO UPDATE SET is_active = true, label = EXCLUDED.label
-                """, workspaceId, ch, ref.trim(), label == null ? "" : label.trim());
+                """, workspaceId, ch, trimmedRef, trimmedLabel);
         evictWorkspace(workspaceId);
         return getNotifications(workspaceId);
     }

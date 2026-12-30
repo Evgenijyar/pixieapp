@@ -373,8 +373,10 @@ try {
     qrCountdownTimer = setInterval(tickCountdown, 1000);
 
     let pollingInFlight = false;
+    let pollSkipTicks = 0;
     qrPollTimer = setInterval(async () => {
       if (!qrState || activeTab !== 'qr' || pollingInFlight || document.hidden) return;
+      if (pollSkipTicks > 0) { pollSkipTicks--; return; }
       pollingInFlight = true;
       try {
         const r = await fetch(BASE + '/api/cabinet/auth/qr/poll', {
@@ -382,6 +384,10 @@ try {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ qrToken: qrState.qrToken, pollSecret: qrState.pollSecret })
         });
+        if (r.status === 429) {
+          pollSkipTicks = 5; // back off ~10s on rate limit
+          return;
+        }
         const d = await r.json().catch(() => ({}));
         if (d.status === 'AUTHENTICATED') {
           stopQrTimers();
