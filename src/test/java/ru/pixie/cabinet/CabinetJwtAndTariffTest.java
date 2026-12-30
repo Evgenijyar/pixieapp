@@ -155,4 +155,113 @@ class CabinetJwtAndTariffTest {
         assertTrue(ru.pixie.cabinet.service.CabinetAnalyticsService.shouldAutoMatchPricingCell(
                 true, java.util.Map.of(), manualComps, 203768L));
     }
+
+    @Test
+    void serviceNameMatcherHandlesBarbershopsCosmetologyAndBeautyWithoutBreakingEpilation() {
+        var M = ru.pixie.cabinet.service.ServiceNameMatcher.class;
+        // --- BARBERSHOP ---
+        // 1. Combo "Стрижка + борода" must match combo, NOT beard-only "Стрижка бороды"
+        var barberCombo = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                101, "Комплекс Стрижка + борода", "Комплекс", "BARBER_COMBO", "BARBER", 2300.0);
+        var beardOnly = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                102, "Стрижка бороды и усов", "Борода", "BARBER_COMBO", "BARBER", 1200.0);
+        var compCombo = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                103, "Модельная стрижка + оформление бороды", "Комплекс", "BARBER_COMBO", "BARBER", 3500.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(barberCombo, java.util.List.of(beardOnly)).isEmpty());
+        assertEquals(103L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(barberCombo, java.util.List.of(beardOnly, compCombo)).orElseThrow().id());
+
+        // 2. Beard synonyms ("Архитектура бороды" <-> "Моделирование бороды" / "Оформление бороды ТОП БАРБЕР")
+        var archBeard = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                104, "Архитектура бороды", "Борода", "BARBER_BEARD", "BARBER", 1400.0);
+        var modelBeard = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                105, "Моделирование бороды ТОП БАРБЕР", "Борода", "BARBER_BEARD", "BARBER", 1600.0);
+        assertEquals(105L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(archBeard, java.util.List.of(modelBeard)).orElseThrow().id());
+
+        // 3. Buzz cut ("ПОД ОДНУ НАСАДКУ" <-> "Стрижка машинкой (одна насадка)")
+        var buzzOwn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                106, "ПОД ОДНУ НАСАДКУ", "Мастер", "BARBER_BUZZ_CUT", "BARBER", 1300.0);
+        var buzzComp = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                107, "Стрижка машинкой (одна насадка)", "Стрижки", "BARBER_BUZZ_CUT", "BARBER", 1400.0);
+        assertEquals(107L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(buzzOwn, java.util.List.of(buzzComp)).orElseThrow().id());
+
+        // 4. Father + son synonyms ("Папа + сын" <-> "Отец и сын"), NOT kids haircut
+        var fatherSon = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                108, "Стрижка папа + сын", "Комплекс", "BARBER_COMBO", "BARBER", 3200.0);
+        var kidsCut = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                109, "Детская стрижка", "Стрижки", "BARBER_KIDS", "BARBER", 1500.0);
+        var otecSyn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                110, "Отец и сын", "Комплекс", "BARBER_COMBO", "BARBER", 3400.0);
+        assertEquals(110L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(fatherSon, java.util.List.of(kidsCut, otecSyn)).orElseThrow().id());
+
+        // 5. Camouflage head must NOT match camouflage beard
+        var camoHead = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                111, "Камуфляж головы", "Камуфляж", "BARBER_CAMOUFLAGE", "BARBER", 1500.0);
+        var camoBeard = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                112, "Камуфляж бороды", "Камуфляж", "BARBER_CAMOUFLAGE", "BARBER", 1000.0);
+        var tonHead = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                113, "Тонировка головы", "Камуфляж", "BARBER_CAMOUFLAGE", "BARBER", 1400.0);
+        assertEquals(113L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(camoHead, java.util.List.of(camoBeard, tonHead)).orElseThrow().id());
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(camoHead, java.util.List.of(camoBeard)).isEmpty());
+
+        // --- COSMETOLOGY ---
+        // 6. Cosmetology BPL phototherapy MUST NEVER match laser/wax epilation of the same body zone
+        var bplFaceNeck = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                201, "Лицо+шея", "BPL(фототерапия)", "COSM_LASER_SKIN", "COSM", 15000.0);
+        var laserEpilNeck = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                202, "Лазерная эпиляция (шея полностью)", "Лазер", "EPIL_LASER_BODY", "EPIL", 2150.0);
+        var rfFaceNeck = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                203, "Микроигольчатый RF-лифтинг (лицо+шея)", "RF", "COSM_SMAS_RF", "COSM", 15000.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(bplFaceNeck, java.util.List.of(laserEpilNeck, rfFaceNeck)).isEmpty());
+
+        // 7. Full hyperhidrosis procedure must NOT match per-unit Dysport (1 ед., 120 rub)
+        var hyperFull = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                204, "Лечение гипергидроза", "Ботулинотерапия", "COSM_BOTULINUM", "COSM", 16500.0);
+        var dysportUnit = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                205, "Диспорт 1 ед (лечение гипергидроза)", "Ботулинотерапия", "COSM_BOTULINUM", "COSM", 120.0);
+        var hyperComp = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                206, "Лечение гипергидроза", "Ботулинотерапия", "COSM_BOTULINUM", "COSM", 18000.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(hyperFull, java.util.List.of(dysportUnit)).isEmpty());
+        assertEquals(206L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(hyperFull, java.util.List.of(dysportUnit, hyperComp)).orElseThrow().id());
+
+        // 8. Peeling back must NOT match Cleaning back even if category is "Чистки, пилинги"
+        var peelBack = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                207, "Пилинг спины", "Пилинги", "COSM_PEELING", "COSM", 5500.0);
+        var cleanBack = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                208, "Чистка спины лечебная HL", "Чистки, пилинги", "COSM_CLEANING_BACK", "COSM", 8000.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(peelBack, java.util.List.of(cleanBack)).isEmpty());
+
+        // 9. SMAS legs must NOT match SMAS face, must match SMAS hips/legs
+        var smasLegs = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                209, "SMAS-ЛИФТИНГ (НОГИ)", "SMAS", "COSM_SMAS_RF", "COSM", 40000.0);
+        var smasFace = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                210, "SMAS лифтинг HIFU \"Лицо под ключ\"", "SMAS", "COSM_SMAS_RF", "COSM", 35000.0);
+        var smasThighs = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                211, "SMAS лифтинг HIFU: бедра (до 900 линий)", "SMAS", "COSM_SMAS_RF", "COSM", 20000.0);
+        assertEquals(211L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(smasLegs, java.util.List.of(smasFace, smasThighs)).orElseThrow().id());
+
+        // --- BROWS / LASHES / NAILS / HAIR ---
+        // 10. Lash volumes (2D != 5D) & lower lashes != upper lashes
+        var lash2d = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                301, "Наращивание 2D", "Ресницы", "LASH_EXT_VOLUME", "LASH", 3900.0);
+        var lash5d = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                302, "Наращивание ресниц 5D", "Ресницы", "LASH_EXT_VOLUME", "LASH", 4000.0);
+        var lash2dRu = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                303, "Наращивание ресниц 2Д", "Ресницы", "LASH_EXT_VOLUME", "LASH", 3600.0);
+        assertEquals(303L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(lash2d, java.util.List.of(lash5d, lash2dRu)).orElseThrow().id());
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(lash2d, java.util.List.of(lash5d)).isEmpty());
+
+        // 11. Nails: manicure without coating != manicure with coating; sole != toes
+        var manNoCoat = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                304, "Маникюр женский без покрытия", "Маникюр", "NAIL_MANICURE_CLEAN", "NAIL", 2000.0);
+        var manWithCoat = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                305, "Маникюр с покрытием от Мастера", "Маникюр", "NAIL_MANICURE_GEL", "NAIL", 1800.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(manNoCoat, java.util.List.of(manWithCoat)).isEmpty());
+
+        // 12. Hair: toning != highlighting ("Тонирование седины" != "Мелирование")
+        var hairTone = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                306, "Тонирование седины", "Окрашивание", "HAIR_COLOR_SINGLE", "HAIR", 2500.0);
+        var hairHigh = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                307, "Мелирование", "Окрашивание", "HAIR_COLOR_COMPLEX", "HAIR", 8000.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(hairTone, java.util.List.of(hairHigh)).isEmpty());
+    }
 }

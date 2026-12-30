@@ -909,16 +909,21 @@ public class CabinetAnalyticsService {
             }
         }, allIds.toArray());
 
-        // Index competitor services by canonical_code for initial smart matching
-        Map<Long, Map<String, List<RawSvc>>> compByCanonical = new HashMap<>();
+        // Index competitor services as Matcher Candidates (by canonical_code and full list)
+        Map<Long, List<ServiceNameMatcher.Candidate>> compAllCands = new HashMap<>();
+        Map<Long, Map<String, List<ServiceNameMatcher.Candidate>>> compCandsByCanonical = new HashMap<>();
         for (var e : compSvcsMap.entrySet()) {
-            Map<String, List<RawSvc>> cm = new HashMap<>();
+            List<ServiceNameMatcher.Candidate> allList = new ArrayList<>();
+            Map<String, List<ServiceNameMatcher.Candidate>> cm = new HashMap<>();
             for (RawSvc s : e.getValue()) {
+                var cand = new ServiceNameMatcher.Candidate(s.id(), s.name(), s.category(), s.canonicalCode(), s.clusterCode(), s.midPrice());
+                allList.add(cand);
                 if (s.canonicalCode() != null && !s.canonicalCode().isBlank()) {
-                    cm.computeIfAbsent(s.canonicalCode(), k -> new ArrayList<>()).add(s);
+                    cm.computeIfAbsent(s.canonicalCode(), k -> new ArrayList<>()).add(cand);
                 }
             }
-            compByCanonical.put(e.getKey(), cm);
+            compAllCands.put(e.getKey(), allList);
+            compCandsByCanonical.put(e.getKey(), cm);
         }
 
         // Load user-managed service rows (own_service_id or SVC:<ownServiceId> in saas.tracked_services) and manual pairs (saas.anchor_pairs)
@@ -981,14 +986,13 @@ public class CabinetAnalyticsService {
             List<ScoredOwn> scored = new ArrayList<>();
             for (RawSvc own : ownSvcs) {
                 int mc = 0;
+                var ownCand = new ServiceNameMatcher.Candidate(own.id(), own.name(), own.category(), own.canonicalCode(), own.clusterCode(), own.midPrice());
                 for (long cid : compIds) {
-                    List<RawSvc> pool = (own.canonicalCode() != null && compByCanonical.getOrDefault(cid, Map.of()).containsKey(own.canonicalCode()))
-                            ? compByCanonical.get(cid).get(own.canonicalCode())
-                            : compSvcsMap.getOrDefault(cid, List.of());
-                    if (pool == null || pool.isEmpty()) continue;
-                    var ownCand = new ServiceNameMatcher.Candidate(own.id(), own.name(), own.category(), own.canonicalCode(), own.midPrice());
-                    var candList = pool.stream().map(c -> new ServiceNameMatcher.Candidate(c.id(), c.name(), c.category(), c.canonicalCode(), c.midPrice())).toList();
-                    if (ServiceNameMatcher.findBestMatch(ownCand, candList).isPresent()) mc++;
+                    List<ServiceNameMatcher.Candidate> ccPool = own.canonicalCode() != null
+                            ? compCandsByCanonical.getOrDefault(cid, Map.of()).get(own.canonicalCode())
+                            : null;
+                    List<ServiceNameMatcher.Candidate> allPool = compAllCands.getOrDefault(cid, List.of());
+                    if (ServiceNameMatcher.findBestMatchWithFallback(ownCand, ccPool, allPool).isPresent()) mc++;
                 }
                 if (mc > 0) scored.add(new ScoredOwn(own, mc));
             }
@@ -1021,15 +1025,13 @@ public class CabinetAnalyticsService {
                 if (compSid != null) {
                     matched = svcById.get(compSid);
                 } else if (shouldAutoMatchPricingCell(hasExplicitConfig, manualForOwn, manualConfiguredCompIds, cid)) {
-                    List<RawSvc> pool = (own.canonicalCode() != null && compByCanonical.getOrDefault(cid, Map.of()).containsKey(own.canonicalCode()))
-                            ? compByCanonical.get(cid).get(own.canonicalCode())
-                            : compSvcsMap.getOrDefault(cid, List.of());
-                    if (pool != null && !pool.isEmpty()) {
-                        var ownCand = new ServiceNameMatcher.Candidate(own.id(), own.name(), own.category(), own.canonicalCode(), own.midPrice());
-                        var candList = pool.stream().map(c -> new ServiceNameMatcher.Candidate(c.id(), c.name(), c.category(), c.canonicalCode(), c.midPrice())).toList();
-                        var best = ServiceNameMatcher.findBestMatch(ownCand, candList);
-                        if (best.isPresent()) matched = svcById.get(best.get().id());
-                    }
+                    var ownCand = new ServiceNameMatcher.Candidate(own.id(), own.name(), own.category(), own.canonicalCode(), own.clusterCode(), own.midPrice());
+                    List<ServiceNameMatcher.Candidate> ccPool = own.canonicalCode() != null
+                            ? compCandsByCanonical.getOrDefault(cid, Map.of()).get(own.canonicalCode())
+                            : null;
+                    List<ServiceNameMatcher.Candidate> allPool = compAllCands.getOrDefault(cid, List.of());
+                    var best = ServiceNameMatcher.findBestMatchWithFallback(ownCand, ccPool, allPool);
+                    if (best.isPresent()) matched = svcById.get(best.get().id());
                 }
                 if (matched != null && matched.midPrice() > 0) {
                     cVals.add(matched.midPrice());
@@ -1389,7 +1391,7 @@ public class CabinetAnalyticsService {
         WorkspaceCtx ws = loadWorkspace(workspaceId);
         List<Long> compIds = loadTrackedCompetitorIds(ws.workspaceId(), ws.companyId(), ws.totalCompetitorsLimit());
         List<Map<String, Object>> ownRows = jdbc.queryForList(
-                "SELECT id, name, COALESCE(category_name, '') AS cat, canonical_code, COALESCE(NULLIF(price_min, 0), NULLIF(price_max, 0)) AS price FROM collect.salon_services WHERE id = ? AND company_id = ?",
+                "SELECT id, name, COALESCE(category_name, '') AS cat, canonical_code, cluster_code, COALESCE(NULLIF(price_min, 0), NULLIF(price_max, 0)) AS price FROM collect.salon_services WHERE id = ? AND company_id = ?",
                 ownServiceId, ws.companyId());
         if (ownRows.isEmpty() || compIds.isEmpty()) return Map.of();
 
@@ -1399,28 +1401,38 @@ public class CabinetAnalyticsService {
                 Objects.toString(o.get("name"), ""),
                 Objects.toString(o.get("cat"), ""),
                 (String) o.get("canonical_code"),
+                (String) o.get("cluster_code"),
                 o.get("price") instanceof Number n ? n.doubleValue() : null
         );
 
         String cIn = String.join(",", Collections.nCopies(compIds.size(), "?"));
         Map<Long, List<ServiceNameMatcher.Candidate>> byComp = new HashMap<>();
+        Map<Long, List<ServiceNameMatcher.Candidate>> byCompCanonical = new HashMap<>();
         jdbc.query("""
-                SELECT id, company_id, name, COALESCE(category_name, '') AS cat, canonical_code,
+                SELECT id, company_id, name, COALESCE(category_name, '') AS cat, canonical_code, cluster_code,
                        COALESCE(NULLIF(price_min, 0), NULLIF(price_max, 0)) AS price
                 FROM collect.salon_services
                 WHERE company_id IN (""" + cIn + ") AND is_active = TRUE", rs -> {
             Double pr = getNullableDouble(rs, "price");
             if (pr == null || pr <= 0) return;
-            byComp.computeIfAbsent(rs.getLong("company_id"), k -> new ArrayList<>())
-                    .add(new ServiceNameMatcher.Candidate(
-                            rs.getLong("id"), rs.getString("name"), rs.getString("cat"),
-                            rs.getString("canonical_code"), pr));
+            long compId = rs.getLong("company_id");
+            String cc = rs.getString("canonical_code");
+            var cand = new ServiceNameMatcher.Candidate(
+                    rs.getLong("id"), rs.getString("name"), rs.getString("cat"),
+                    cc, rs.getString("cluster_code"), pr);
+            byComp.computeIfAbsent(compId, k -> new ArrayList<>()).add(cand);
+            if (ownCand.canonicalCode() != null && ownCand.canonicalCode().equals(cc)) {
+                byCompCanonical.computeIfAbsent(compId, k -> new ArrayList<>()).add(cand);
+            }
         }, compIds.toArray());
 
         Map<String, Long> out = new LinkedHashMap<>();
         for (long cid : compIds) {
-            List<ServiceNameMatcher.Candidate> list = byComp.getOrDefault(cid, List.of());
-            var best = ServiceNameMatcher.findBestMatch(ownCand, list);
+            var best = ServiceNameMatcher.findBestMatchWithFallback(
+                    ownCand,
+                    byCompCanonical.get(cid),
+                    byComp.getOrDefault(cid, List.of())
+            );
             out.put(String.valueOf(cid), best.map(ServiceNameMatcher.Candidate::id).orElse(null));
         }
         return out;
@@ -1471,14 +1483,14 @@ public class CabinetAnalyticsService {
         }
 
         String in = String.join(",", Collections.nCopies(allIds.size(), "?"));
-        record SvcItem(long id, long companyId, String name, String category, String canonicalCode, Double price) {}
+        record SvcItem(long id, long companyId, String name, String category, String canonicalCode, String clusterCode, Double price) {}
         List<SvcItem> ownSvcs = new ArrayList<>();
         Map<Long, List<SvcItem>> compSvcsMap = new LinkedHashMap<>();
         Map<Long, SvcItem> byId = new HashMap<>();
         for (long cid : compIds) compSvcsMap.put(cid, new ArrayList<>());
 
         jdbc.query("""
-                SELECT id, company_id, name, COALESCE(category_name, '') AS cat, canonical_code,
+                SELECT id, company_id, name, COALESCE(category_name, '') AS cat, canonical_code, cluster_code,
                        COALESCE(NULLIF(price_min, 0), NULLIF(price_max, 0)) AS price
                 FROM collect.salon_services
                 WHERE company_id IN (""" + in + """
@@ -1491,6 +1503,7 @@ public class CabinetAnalyticsService {
                     rs.getString("name"),
                     rs.getString("cat"),
                     rs.getString("canonical_code"),
+                    rs.getString("cluster_code"),
                     getNullableDouble(rs, "price")
             );
             byId.put(item.id(), item);
@@ -1501,14 +1514,19 @@ public class CabinetAnalyticsService {
             }
         }, allIds.toArray());
 
-        Map<Long, Map<String, List<SvcItem>>> compByCanonical = new HashMap<>();
+        Map<Long, List<ServiceNameMatcher.Candidate>> compAllCands = new HashMap<>();
+        Map<Long, Map<String, List<ServiceNameMatcher.Candidate>>> compByCanonical = new HashMap<>();
         for (var e : compSvcsMap.entrySet()) {
-            Map<String, List<SvcItem>> cm = new HashMap<>();
+            List<ServiceNameMatcher.Candidate> allC = new ArrayList<>();
+            Map<String, List<ServiceNameMatcher.Candidate>> cm = new HashMap<>();
             for (SvcItem s : e.getValue()) {
+                var cand = new ServiceNameMatcher.Candidate(s.id(), s.name(), s.category(), s.canonicalCode(), s.clusterCode(), s.price());
+                allC.add(cand);
                 if (s.canonicalCode() != null && !s.canonicalCode().isBlank()) {
-                    cm.computeIfAbsent(s.canonicalCode(), k -> new ArrayList<>()).add(s);
+                    cm.computeIfAbsent(s.canonicalCode(), k -> new ArrayList<>()).add(cand);
                 }
             }
+            compAllCands.put(e.getKey(), allC);
             compByCanonical.put(e.getKey(), cm);
         }
 
@@ -1518,6 +1536,8 @@ public class CabinetAnalyticsService {
             List<Map<String, Object>> pairs = new ArrayList<>();
             int matchedCount = 0;
             boolean hasManual = false;
+            var ownCand = new ServiceNameMatcher.Candidate(
+                    own.id(), own.name(), own.category(), own.canonicalCode(), own.clusterCode(), own.price());
             for (long cid : compIds) {
                 Long manualCompSid = manualForOwn.get(cid);
                 SvcItem matched = null;
@@ -1531,21 +1551,15 @@ public class CabinetAnalyticsService {
                     }
                 }
                 if (matched == null) {
-                    List<SvcItem> pool = (own.canonicalCode() != null && compByCanonical.getOrDefault(cid, Map.of()).containsKey(own.canonicalCode()))
-                            ? compByCanonical.get(cid).get(own.canonicalCode())
-                            : compSvcsMap.getOrDefault(cid, List.of());
-                    if (pool != null && !pool.isEmpty()) {
-                        ServiceNameMatcher.Candidate ownCand = new ServiceNameMatcher.Candidate(
-                                own.id(), own.name(), own.category(), own.canonicalCode(), own.price());
-                        List<ServiceNameMatcher.Candidate> candList = pool.stream()
-                                .map(c -> new ServiceNameMatcher.Candidate(c.id(), c.name(), c.category(), c.canonicalCode(), c.price()))
-                                .toList();
-                        var best = ServiceNameMatcher.findBestMatch(ownCand, candList);
-                        if (best.isPresent()) {
-                            matched = byId.get(best.get().id());
-                            mode = "AUTO";
-                            matchedCount++;
-                        }
+                    List<ServiceNameMatcher.Candidate> ccPool = own.canonicalCode() != null
+                            ? compByCanonical.getOrDefault(cid, Map.of()).get(own.canonicalCode())
+                            : null;
+                    var best = ServiceNameMatcher.findBestMatchWithFallback(
+                            ownCand, ccPool, compAllCands.getOrDefault(cid, List.of()));
+                    if (best.isPresent()) {
+                        matched = byId.get(best.get().id());
+                        mode = "AUTO";
+                        matchedCount++;
                     }
                 }
                 pairs.add(mapOf(
