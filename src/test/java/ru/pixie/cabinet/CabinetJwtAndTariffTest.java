@@ -352,5 +352,96 @@ class CabinetJwtAndTariffTest {
         var maleBrow = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
                 509, "Мужская коррекция бровей", "Брови", "BROW_MEN", "BROW", 1150.0);
         assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(browSet, java.util.List.of(maleBrow)).isEmpty());
+
+        // 23. Master grade soft tie-breaker: BASE matches BASE even if TOP price is closer; never drops match if grade differs
+        var ownBaseCut = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                601, "МУЖСКАЯ СТРИЖКА", "Мастер", "BARBER_HAIRCUT_MEN", "BARBER", 2000.0);
+        var compBaseCut = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                602, "Мужская стрижка БАРБЕР", "СТРИЖКА", "BARBER_HAIRCUT_MEN", "BARBER", 1300.0);
+        var compProCut = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                603, "Мужская стрижка ПРО БАРБЕР", "СТРИЖКА", "BARBER_HAIRCUT_MEN", "BARBER", 1850.0);
+        var compTopCut = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                604, "Мужская стрижка ТОП БАРБЕР", "СТРИЖКА", "BARBER_HAIRCUT_MEN", "BARBER", 2800.0);
+        assertEquals(602L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(
+                ownBaseCut, java.util.List.of(compTopCut, compProCut, compBaseCut)).orElseThrow().id());
+        // If competitor only has TOP BARBER, still matches (never drops!)
+        assertEquals(604L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(
+                ownBaseCut, java.util.List.of(compTopCut)).orElseThrow().id());
+
+        // 24. Minzdrav code cleanup ("А16.01.024. Пилинг век" <-> "Пилинг век")
+        var mzOwn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                605, "А16.01.024. Пилинг век", "Уходовая косметология", "COSM_PEELING", "COSM", 2900.0);
+        var mzComp = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                606, "Пилинг век", "Пилинги", "COSM_PEELING", "COSM", 2500.0);
+        assertEquals(606L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(
+                mzOwn, java.util.List.of(mzComp)).orElseThrow().id());
+
+        // 25. Unified ranking: ranks services by confirmed competitor matches and deduplicates master grades (BASE first)
+        var ownBase = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                701, "Мужская стрижка", "Мастер", "BARBER_HAIRCUT_MEN", "BARBER", 2000.0);
+        var ownTop = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                702, "Мужская стрижка", "Бренд-мастер", "BARBER_HAIRCUT_MEN", "BARBER", 3000.0);
+        var ownRare = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                703, "Анестезия акриол", "Доп", "BARBER_WAX", "BARBER", 500.0);
+        var compMap = java.util.Map.of(
+                10L, java.util.List.of(compBaseCut),
+                20L, java.util.List.of(compProCut)
+        );
+        var ranked = ru.pixie.cabinet.service.ServiceNameMatcher.rankOwnServices(
+                java.util.List.of(ownRare, ownTop, ownBase), compMap, java.util.Set.of("BARBER_HAIRCUT_MEN"));
+        assertEquals(2, ranked.size()); // ownBase & ownTop deduplicated into 1 BASE representative
+        assertEquals(701L, ranked.get(0).service().id()); // highest matches + BASE grade wins
+        assertEquals(2, ranked.get(0).matchedCompsCount());
+        assertEquals(703L, ranked.get(1).service().id());
+        assertEquals(0, ranked.get(1).matchedCompsCount());
+
+        // 26. Cyrillic Unicode \b in normalizeCosmText: "РФ лифтинг лица" <-> "RF-лифтинг лица", "1 единица" <-> "1 ед."
+        var rfCyr = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                710, "РФ лифтинг лица", "Аппаратная косметология", "COSM_RF", "COSM", 5000.0);
+        var rfLat = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                711, "RF-лифтинг лица", "Косметология", "COSM_RF", "COSM", 5200.0);
+        assertEquals(711L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(rfCyr, java.util.List.of(rfLat)).orElseThrow().id());
+
+        var dysUnit1 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                712, "Диспорт 1 единица", "Инъекции", "COSM_BOTOX", "COSM", 130.0);
+        var dysUnit2 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                713, "Диспорт (1 ед.)", "Инъекции", "COSM_BOTOX", "COSM", 140.0);
+        assertEquals(713L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(dysUnit1, java.util.List.of(dysUnit2)).orElseThrow().id());
+
+        // 27. Cyrillic Unicode \b in extractComplexTier: "Комплекс 2 зоны" must NOT be falsely classified as Tier 2
+        var epil2Zones = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                714, "Комплекс 2 зоны: подмышки + глубокое бикини", "Эпиляция", "EPIL_LASER_COMPLEX", "EPIL", 2500.0);
+        var epilTier1SameZones = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                715, "Комплекс 1: подмышки + глубокое бикини", "Эпиляция", "EPIL_LASER_COMPLEX", "EPIL", 2400.0);
+        assertEquals(715L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(epil2Zones, java.util.List.of(epilTier1SameZones)).orElseThrow().id());
+
+        // 28. Minzdrav consultation code B01.008.001 stripped properly
+        var bCodeOwn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                716, "B01.008.001 Прием врача-косметолога", "Консультации", "COSM_CONSULT", "COSM", 1500.0);
+        var bCodeComp = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                717, "Прием врача-косметолога", "Консультации", "COSM_CONSULT", "COSM", 1600.0);
+        assertEquals(717L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(bCodeOwn, java.util.List.of(bCodeComp)).orElseThrow().id());
+
+        // 29. selectDiverseTopServices: matched (>0) services ALWAYS win over 0-match services even with distinct canonical_code
+        var m1 = new ru.pixie.cabinet.service.ServiceNameMatcher.RankedService(
+                new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(801, "Услуга A1", "", "CODE_A", "EPIL", 1000.0), 3, java.util.Map.of(), true, 2);
+        var m2 = new ru.pixie.cabinet.service.ServiceNameMatcher.RankedService(
+                new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(802, "Услуга A2", "", "CODE_A", "EPIL", 1100.0), 2, java.util.Map.of(), false, 2);
+        var z1 = new ru.pixie.cabinet.service.ServiceNameMatcher.RankedService(
+                new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(803, "Услуга B0", "", "CODE_B", "EPIL", 1200.0), 0, java.util.Map.of(), false, 2);
+        var diverse = ru.pixie.cabinet.service.ServiceNameMatcher.selectDiverseTopServices(java.util.List.of(m1, m2, z1), 2);
+        assertEquals(2, diverse.size());
+        assertEquals(801L, diverse.get(0).service().id());
+        assertEquals(802L, diverse.get(1).service().id()); // matched A2 wins over 0-match B0!
+
+        // 30. rankOwnServices deduplicates grade words inside service names too ("Мужская стрижка БАРБЕР" vs "Мужская стрижка ТОП БАРБЕР")
+        var cutBarber = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                810, "Мужская стрижка БАРБЕР", "СТРИЖКА", "BARBER_HAIRCUT_MEN", "BARBER", 1500.0);
+        var cutTopBarber = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                811, "Мужская стрижка ТОП БАРБЕР", "СТРИЖКА", "BARBER_HAIRCUT_MEN", "BARBER", 2200.0);
+        var rankedGradeDedup = ru.pixie.cabinet.service.ServiceNameMatcher.rankOwnServices(
+                java.util.List.of(cutTopBarber, cutBarber), compMap, java.util.Set.of("BARBER_HAIRCUT_MEN"));
+        assertEquals(1, rankedGradeDedup.size());
+        assertEquals(810L, rankedGradeDedup.get(0).service().id());
     }
 }

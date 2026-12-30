@@ -15,16 +15,30 @@ import java.util.regex.Pattern;
  */
 public final class ServiceNameMatcher {
 
+    public static final String MATCHER_VERSION = "4.0";
+
     public record Candidate(long id, String name, String category, String canonicalCode, String clusterCode, Double price) {
         public Candidate(long id, String name, String category, String canonicalCode, Double price) {
             this(id, name, category, canonicalCode, deriveCluster(canonicalCode), price);
         }
     }
 
+    public record RankedService(
+            Candidate service,
+            int matchedCompsCount,
+            Map<Long, Candidate> matchedByComp,
+            boolean isAnchor,
+            int gradeTier
+    ) {}
+
     private static final double MIN_MATCH_SCORE = 0.45;
     private static final double MAX_PRICE_RATIO = 8.0;
 
     private static final Pattern NON_WORD = Pattern.compile("[^a-zа-я0-9/]+");
+    private static final Pattern MINZDRAV_CODE = Pattern.compile(
+            "^\\s*[aаbв]\\d{2}\\.\\d{2}\\.\\d{3}(?:\\.\\d{3})?\\.?\\s*",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
+    );
     private static final Pattern LEGAL_DISCLAIMER_PARENS = Pattern.compile(
             "\\([^)]*(?:окончательн[а-я]*\\s+выбор|не\\s+является\\s+окончательн|подробности\\s+у\\s+администратора|цена\\s+указана\\s+без\\s+скидки|на\\s+консультации)[^)]*\\)",
             Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
@@ -137,50 +151,233 @@ public final class ServiceNameMatcher {
         return null;
     }
 
+    private record ScoredCandidate(Candidate cand, double score, int gradeDist, double priceDiff) {}
+
     public static Optional<Candidate> findBestMatch(Candidate own, List<Candidate> candidates) {
         if (own == null || candidates == null || candidates.isEmpty()) return Optional.empty();
         double ownPrice = own.price() == null ? 0.0 : own.price();
         boolean ownHoliday = isHolidaySurcharge(own.name());
+        int ownGrade = extractMasterGrade(own.name(), own.category());
 
-        Candidate bestRegular = null;
-        double bestRegularScore = 0.0;
-        double bestRegularPriceDiff = Double.MAX_VALUE;
-
-        Candidate bestHoliday = null;
-        double bestHolidayScore = 0.0;
-        double bestHolidayPriceDiff = Double.MAX_VALUE;
+        List<ScoredCandidate> regularPool = new ArrayList<>();
+        List<ScoredCandidate> holidayPool = new ArrayList<>();
 
         for (Candidate c : candidates) {
             if (c == null || c.name() == null || c.name().isBlank()) continue;
             double sc = similarity(own, c);
             if (sc < MIN_MATCH_SCORE) continue;
 
+            int candGrade = extractMasterGrade(c.name(), c.category());
+            int gDist = gradeDistance(ownGrade, candGrade);
             double pDiff = (ownPrice > 0 && c.price() != null && c.price() > 0)
                     ? Math.abs(c.price() - ownPrice) / Math.max(ownPrice, c.price())
                     : 1.0;
 
             boolean holidayCand = !ownHoliday && isHolidaySurcharge(c.name());
+            ScoredCandidate entry = new ScoredCandidate(c, sc, gDist, pDiff);
             if (holidayCand) {
-                if (bestHoliday == null
-                        || sc > bestHolidayScore + 0.06
-                        || (Math.abs(sc - bestHolidayScore) <= 0.06 && pDiff < bestHolidayPriceDiff)) {
-                    bestHoliday = c;
-                    bestHolidayScore = sc;
-                    bestHolidayPriceDiff = pDiff;
-                }
+                holidayPool.add(entry);
             } else {
-                if (bestRegular == null
-                        || sc > bestRegularScore + 0.06
-                        || (Math.abs(sc - bestRegularScore) <= 0.06 && pDiff < bestRegularPriceDiff)) {
-                    bestRegular = c;
-                    bestRegularScore = sc;
-                    bestRegularPriceDiff = pDiff;
-                }
+                regularPool.add(entry);
             }
         }
         // Always prefer a regular service over a holiday surcharge duplicate (e.g. "31.12 Приоритетное бронирование"),
         // but still allow the holiday card if the competitor has NO regular version in the catalog.
-        return Optional.ofNullable(bestRegular != null ? bestRegular : bestHoliday);
+        List<ScoredCandidate> activePool = !regularPool.isEmpty() ? regularPool : holidayPool;
+        return Optional.ofNullable(pickBestFromPool(activePool));
+    }
+
+    private static Candidate pickBestFromPool(List<ScoredCandidate> pool) {
+        if (pool.isEmpty()) return null;
+        double maxScore = 0.0;
+        for (ScoredCandidate sc : pool) {
+            if (sc.score() > maxScore) maxScore = sc.score();
+        }
+        double threshold = maxScore - 0.06;
+        ScoredCandidate best = null;
+        for (ScoredCandidate sc : pool) {
+            if (sc.score() < threshold) continue;
+            if (best == null
+                    || sc.gradeDist() < best.gradeDist()
+                    || (sc.gradeDist() == best.gradeDist() && sc.priceDiff() < best.priceDiff())
+                    || (sc.gradeDist() == best.gradeDist() && sc.priceDiff() == best.priceDiff() && sc.score() > best.score())) {
+                best = sc;
+            }
+        }
+        return best == null ? null : best.cand();
+    }
+
+    /**
+     * Ranks own salon services by the number of competitors with confirmed matches via {@link #findBestMatchWithFallback}.
+     * Deduplicates identical service names repeated across master grades (preferring BASE grade + highest match count).
+     */
+    public static List<RankedService> rankOwnServices(
+            List<Candidate> ownServices,
+            Map<Long, List<Candidate>> compServicesByCompId,
+            Set<String> anchorCodes
+    ) {
+        if (ownServices == null || ownServices.isEmpty()) return List.of();
+        Map<Long, Map<String, List<Candidate>>> compByCanonical = new HashMap<>();
+        if (compServicesByCompId != null) {
+            for (var e : compServicesByCompId.entrySet()) {
+                Map<String, List<Candidate>> cm = new HashMap<>();
+                for (Candidate c : e.getValue()) {
+                    if (c.canonicalCode() != null && !c.canonicalCode().isBlank()) {
+                        cm.computeIfAbsent(c.canonicalCode(), k -> new ArrayList<>()).add(c);
+                    }
+                }
+                compByCanonical.put(e.getKey(), cm);
+            }
+        }
+
+        // Deduplicate by (normalizedName + canonicalCode) keeping the best representative (highest matches, BASE grade first)
+        Map<String, RankedService> deduped = new LinkedHashMap<>();
+        for (Candidate own : ownServices) {
+            if (own == null || own.name() == null || own.name().isBlank()) continue;
+            if (own.price() == null || own.price() <= 0) continue;
+
+            Map<Long, Candidate> matchedMap = new LinkedHashMap<>();
+            if (compServicesByCompId != null) {
+                for (var e : compServicesByCompId.entrySet()) {
+                    long cid = e.getKey();
+                    List<Candidate> ccPool = (own.canonicalCode() != null && !own.canonicalCode().isBlank())
+                            ? compByCanonical.getOrDefault(cid, Map.of()).get(own.canonicalCode())
+                            : null;
+                    Optional<Candidate> best = findBestMatchWithFallback(own, ccPool, e.getValue());
+                    best.ifPresent(c -> matchedMap.put(cid, c));
+                }
+            }
+            boolean isAnchor = anchorCodes != null && own.canonicalCode() != null && anchorCodes.contains(own.canonicalCode());
+            int grade = extractMasterGrade(own.name(), own.category());
+            RankedService rs = new RankedService(own, matchedMap.size(), matchedMap, isAnchor, grade);
+
+            String baseNorm = normalizeText(own.name());
+            String stripped = stripStopWords(baseNorm);
+            String dedupTitle = stripped.isEmpty() ? baseNorm : stripped;
+            String normKey = dedupTitle + "|" + (own.canonicalCode() == null ? "" : own.canonicalCode());
+            RankedService prev = deduped.get(normKey);
+            if (prev == null
+                    || rs.matchedCompsCount() > prev.matchedCompsCount()
+                    || (rs.matchedCompsCount() == prev.matchedCompsCount() && gradePreferenceOrder(rs.gradeTier()) < gradePreferenceOrder(prev.gradeTier()))) {
+                deduped.put(normKey, rs);
+            }
+        }
+
+        List<RankedService> out = new ArrayList<>(deduped.values());
+        out.sort(Comparator
+                .comparingInt(RankedService::matchedCompsCount).reversed()
+                .thenComparing((RankedService r) -> !r.isAnchor())
+                .thenComparingInt(r -> gradePreferenceOrder(r.gradeTier()))
+                .thenComparing(r -> r.service().name()));
+        return out;
+    }
+
+    /**
+     * Selects up to {@code limit} top ranked services while preferring distinct {@code canonical_code} groups first
+     * so initial tracking lists cover diverse directions instead of 3 variants of the same service.
+     * Confirmed matches ({@code matchedCompsCount > 0}) are always exhausted before falling back to 0-match services.
+     */
+    public static List<RankedService> selectDiverseTopServices(List<RankedService> ranked, int limit) {
+        if (ranked == null || ranked.isEmpty() || limit <= 0) return List.of();
+        List<RankedService> matched = new ArrayList<>();
+        List<RankedService> unmatched = new ArrayList<>();
+        for (RankedService r : ranked) {
+            if (r.matchedCompsCount() > 0) matched.add(r);
+            else unmatched.add(r);
+        }
+
+        List<RankedService> selected = new ArrayList<>();
+        Set<Long> usedIds = new HashSet<>();
+        pickDiverseFromBucket(matched, limit, selected, usedIds);
+        if (selected.size() < limit && !unmatched.isEmpty()) {
+            pickDiverseFromBucket(unmatched, limit, selected, usedIds);
+        }
+        return selected;
+    }
+
+    private static void pickDiverseFromBucket(
+            List<RankedService> bucket,
+            int limit,
+            List<RankedService> selected,
+            Set<Long> usedIds
+    ) {
+        Set<String> usedCodes = new HashSet<>();
+        // Pass 1: one best service per distinct canonical_code
+        for (RankedService r : bucket) {
+            if (selected.size() >= limit) break;
+            if (usedIds.contains(r.service().id())) continue;
+            String cc = r.service().canonicalCode();
+            if (cc != null && !cc.isBlank()) {
+                if (usedCodes.add(cc)) {
+                    selected.add(r);
+                    usedIds.add(r.service().id());
+                }
+            } else {
+                selected.add(r);
+                usedIds.add(r.service().id());
+            }
+        }
+        // Pass 2: fill remaining slots with next highest-matched services in this bucket
+        if (selected.size() < limit) {
+            for (RankedService r : bucket) {
+                if (selected.size() >= limit) break;
+                if (usedIds.add(r.service().id())) {
+                    selected.add(r);
+                }
+            }
+        }
+    }
+
+    /**
+     * Extracts master qualification tier from service name + category:
+     * 1 = JUNIOR, 2 = BASE, 3 = SENIOR, 4 = TOP, 0 = UNKNOWN.
+     */
+    public static int extractMasterGrade(String name, String category) {
+        int gName = extractGradeFromText(name);
+        if (gName > 0) return gName;
+        return extractGradeFromText(category);
+    }
+
+    private static int extractGradeFromText(String raw) {
+        if (raw == null || raw.isBlank()) return 0;
+        String padded = " " + normalizeText(raw) + " ";
+        if (padded.contains(" стажер") || padded.contains(" юниор") || padded.contains(" junior")
+                || padded.contains(" начинающ") || padded.contains(" младш")) {
+            return 1;
+        }
+        if (padded.contains(" топ ") || padded.contains(" top ") || padded.contains(" vip ") || padded.contains(" вип ")
+                || padded.contains(" бренд") || padded.contains(" основател") || padded.contains(" эксперт")
+                || padded.contains(" expert") || padded.contains(" премиум") || padded.contains(" арт директор")) {
+            return 4;
+        }
+        if (padded.contains(" старш") || padded.contains(" ведущ") || padded.contains(" про ")
+                || padded.contains(" pro ") || padded.contains(" профи") || padded.contains(" высш")) {
+            return 3;
+        }
+        if (padded.contains(" мастер") || padded.contains(" барбер") || padded.contains(" barber")
+                || padded.contains(" стилист") || padded.contains(" basic") || padded.contains(" базов")) {
+            return 2;
+        }
+        return 0;
+    }
+
+    private static int gradeDistance(int gOwn, int gCand) {
+        if (gOwn == gCand) return 0;
+        if (gOwn > 0 && gCand > 0) return Math.abs(gOwn - gCand);
+        // One side has no explicit grade: prefer BASE (2) over TOP (4) / JUNIOR (1)
+        int known = gOwn > 0 ? gOwn : gCand;
+        return known == 2 ? 1 : 2;
+    }
+
+    private static int gradePreferenceOrder(int grade) {
+        return switch (grade) {
+            case 2 -> 0; // BASE first
+            case 0 -> 1; // Unspecified next
+            case 3 -> 2; // SENIOR
+            case 4 -> 3; // TOP
+            case 1 -> 4; // JUNIOR last
+            default -> 5;
+        };
     }
 
     /**
@@ -857,10 +1054,10 @@ public final class ServiceNameMatcher {
 
     private static String normalizeCosmText(String norm) {
         return norm
-                .replaceAll("\\bрф\\b", "rf")
-                .replaceAll("\\bсмас\\b", "smas")
-                .replaceAll("\\bуз\\b", "ультразвуковая")
-                .replaceAll("\\bединиц[а-я]*\\b", "ед")
+                .replaceAll("(?U)\\bрф\\b", "rf")
+                .replaceAll("(?U)\\bсмас\\b", "smas")
+                .replaceAll("(?U)\\bуз\\b", "ультразвуковая")
+                .replaceAll("(?U)\\bединиц[а-я]*\\b", "ед")
                 .replaceAll("плазмотерап[а-я]*|плазмолифт[а-я]*", "плазма")
                 .replaceAll("мануальн[а-я]*|ручн[а-я]*", "механическая")
                 .replaceAll("многоигольчат[а-я]*|игольчат[а-я]*", "микроигольчатый")
@@ -927,7 +1124,7 @@ public final class ServiceNameMatcher {
     private static int extractComplexTier(String raw, String norm) {
         if (!isComplex(raw, norm)) return 0;
         // Strip zone count like "1 зона" / "2 зоны" / "3 зоны" so it is NEVER confused with Complex Tier 1/2/3!
-        String cleaned = norm.replaceAll("\\b[1-3]\\s+зон[а-я]*\\b", " ");
+        String cleaned = norm.replaceAll("(?U)\\b[1-3]\\s+зон[а-я]*\\b", " ");
         String padded = " " + cleaned + " ";
         if (padded.contains(" s ") || padded.contains(" мини") || padded.contains(" 1 ") || cleaned.endsWith(" 1") || cleaned.endsWith(" s")) return 1;
         if (padded.contains(" m ") || padded.contains(" стандарт") || padded.contains(" 2 ") || cleaned.endsWith(" 2") || cleaned.endsWith(" m")) return 2;
@@ -943,7 +1140,8 @@ public final class ServiceNameMatcher {
 
     private static String normalizeText(String raw) {
         if (raw == null) return "";
-        String s = LEGAL_DISCLAIMER_PARENS.matcher(raw).replaceAll(" ");
+        String s = MINZDRAV_CODE.matcher(raw).replaceFirst("");
+        s = LEGAL_DISCLAIMER_PARENS.matcher(s).replaceAll(" ");
         s = s.toLowerCase(Locale.ROOT)
                 .replace('ё', 'е')
                 .replace("логт", "локт")

@@ -297,10 +297,15 @@ public class WorkspaceProvisionService {
                 """, workspaceId, companyId);
 
         List<Map<String, Object>> comps = jdbc.query("""
-                SELECT target_company_id, COALESCE(ROUND(distance_km * 1000), 0)::int AS dist_m, rank_order
-                FROM collect.salon_competitor_edges
-                WHERE source_company_id = ?
-                ORDER BY rank_order ASC
+                SELECT e.target_company_id, COALESCE(ROUND(e.distance_km * 1000), 0)::int AS dist_m, e.rank_order
+                FROM collect.salon_competitor_edges e
+                JOIN app.platform_companies c ON c.id = e.target_company_id
+                WHERE e.source_company_id = ? AND c.is_active = TRUE
+                ORDER BY e.service_overlap_pct DESC NULLS LAST,
+                         e.shared_codes_count DESC NULLS LAST,
+                         e.distance_km ASC NULLS LAST,
+                         e.rank_order ASC,
+                         e.target_company_id ASC
                 LIMIT ?
                 """, (rs, i) -> Map.of(
                 "tid", rs.getLong("target_company_id"),
@@ -308,41 +313,76 @@ public class WorkspaceProvisionService {
                 "rank", rs.getInt("rank_order")
         ), companyId, compLimit);
 
+        List<Long> compIds = new ArrayList<>();
         int ord = 1;
         for (var c : comps) {
+            long tid = ((Number) c.get("tid")).longValue();
+            compIds.add(tid);
             jdbc.update("""
                     INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
                     VALUES (?, ?, 'COMPETITOR', ?, ?, 'AUTO', true)
                     ON CONFLICT (workspace_id, company_id) DO NOTHING
-                    """, workspaceId, c.get("tid"), c.get("distM"), ord++);
+                    """, workspaceId, tid, c.get("distM"), ord++);
         }
 
-        // 2. Seed up to 10 anchor canonical services of this salon
-        List<Map<String, Object>> svcs = jdbc.query("""
-                SELECT s.canonical_code,
-                       MIN(COALESCE(t.title_ru, s.name)) AS title_ru,
-                       BOOL_OR(COALESCE(t.is_anchor, false)) AS is_anchor,
-                       COUNT(*) AS cnt
-                FROM collect.salon_services s
-                LEFT JOIN collect.service_taxonomy t ON t.canonical_code = s.canonical_code
-                WHERE s.company_id = ? AND s.is_active = TRUE
-                  AND s.canonical_code IS NOT NULL
-                  AND COALESCE(s.cluster_code, 'OTHER') <> 'OTHER'
-                GROUP BY s.canonical_code
-                ORDER BY BOOL_OR(COALESCE(t.is_anchor, false)) DESC, COUNT(*) DESC
-                LIMIT 10
-                """, (rs, i) -> Map.of(
-                "code", rs.getString("canonical_code"),
-                "title", rs.getString("title_ru")
-        ), companyId);
+        // 2. Seed up to 10 own services ranked by confirmed matches across selected competitors (unified v4.0 matcher)
+        List<Long> allSvcCompIds = new ArrayList<>();
+        allSvcCompIds.add(companyId);
+        allSvcCompIds.addAll(compIds);
+        String inPlaceholders = String.join(",", Collections.nCopies(allSvcCompIds.size(), "?"));
+        List<ServiceNameMatcher.Candidate> ownCands = new ArrayList<>();
+        Map<Long, List<ServiceNameMatcher.Candidate>> compAllCands = new LinkedHashMap<>();
+        for (long cid : compIds) compAllCands.put(cid, new ArrayList<>());
+
+        jdbc.query("""
+                SELECT id, company_id, name, category_name, canonical_code, cluster_code,
+                       CASE WHEN COALESCE(price_min, 0) > 0 AND COALESCE(price_max, 0) > 0
+                            THEN (price_min + price_max) / 2.0
+                            ELSE GREATEST(COALESCE(price_min, 0), COALESCE(price_max, 0)) END AS mid_price
+                FROM collect.salon_services
+                WHERE company_id IN (""" + inPlaceholders + """
+                ) AND is_active = TRUE
+                  AND (COALESCE(price_min, 0) > 0 OR COALESCE(price_max, 0) > 0)
+                """, rs -> {
+            long sid = rs.getLong("id");
+            long cid = rs.getLong("company_id");
+            double price = rs.getDouble("mid_price");
+            if (price <= 0) return;
+            ServiceNameMatcher.Candidate cand = new ServiceNameMatcher.Candidate(
+                    sid,
+                    rs.getString("name"),
+                    rs.getString("category_name"),
+                    rs.getString("canonical_code"),
+                    rs.getString("cluster_code"),
+                    price
+            );
+            if (cid == companyId) {
+                ownCands.add(cand);
+            } else {
+                compAllCands.computeIfAbsent(cid, k -> new ArrayList<>()).add(cand);
+            }
+        }, allSvcCompIds.toArray());
+
+        Set<String> anchorCodes = new HashSet<>(jdbc.queryForList(
+                "SELECT DISTINCT canonical_code FROM collect.service_taxonomy WHERE COALESCE(is_anchor, FALSE) = TRUE",
+                String.class));
+        List<ServiceNameMatcher.RankedService> ranked = ServiceNameMatcher.rankOwnServices(ownCands, compAllCands, anchorCodes);
+        List<ServiceNameMatcher.RankedService> top = ServiceNameMatcher.selectDiverseTopServices(ranked, 10);
 
         int sOrd = 1;
-        for (var sv : svcs) {
+        for (var r : top) {
+            long sid = r.service().id();
+            String code = "SVC:" + sid;
+            String title = r.service().name();
             jdbc.update("""
-                    INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, sort_order, is_active)
-                    VALUES (?, ?, ?, ?, true)
-                    ON CONFLICT (workspace_id, canonical_code) DO NOTHING
-                    """, workspaceId, sv.get("code"), sv.get("title"), sOrd++);
+                    INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, own_service_id, sort_order, is_active)
+                    VALUES (?, ?, ?, ?, ?, true)
+                    ON CONFLICT (workspace_id, canonical_code) DO UPDATE
+                    SET title_ru = EXCLUDED.title_ru,
+                        own_service_id = EXCLUDED.own_service_id,
+                        sort_order = EXCLUDED.sort_order,
+                        is_active = true
+                    """, workspaceId, code, title, sid, sOrd++);
         }
 
         ensureMinimumDefaults(workspaceId, companyId, defaultTgRef);

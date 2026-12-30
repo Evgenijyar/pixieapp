@@ -35,7 +35,7 @@ public class CabinetAnalyticsService {
     private static final int MAX_CACHE_ENTRIES = 2000;
 
     private record CacheEntry(long expiresAtMs, long insertedAtMs, Map<String, Object> payload) {}
-    private record TaxonomySnapshot(long expiresAtMs, Map<String, String> titles, Map<String, String> clusters) {}
+    private record TaxonomySnapshot(long expiresAtMs, Map<String, String> titles, Map<String, String> clusters, Set<String> anchorCodes) {}
 
     private final java.util.concurrent.ConcurrentHashMap<String, CacheEntry> sectionCache = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Map<String, Object>>> inFlight = new java.util.concurrent.ConcurrentHashMap<>();
@@ -174,15 +174,27 @@ public class CabinetAnalyticsService {
             }
             Map<String, String> titles = new HashMap<>();
             Map<String, String> clusters = new HashMap<>();
-            jdbc.query("SELECT canonical_code, MIN(title_ru) AS t, MIN(cluster_code) AS cl FROM collect.service_taxonomy GROUP BY canonical_code", rs -> {
+            Set<String> anchorCodes = new HashSet<>();
+            jdbc.query("""
+                    SELECT canonical_code,
+                           MIN(title_ru) AS t,
+                           MIN(cluster_code) AS cl,
+                           BOOL_OR(COALESCE(is_anchor, FALSE)) AS is_anchor
+                    FROM collect.service_taxonomy
+                    GROUP BY canonical_code
+                    """, rs -> {
                 String code = rs.getString("canonical_code");
                 titles.put(code, cleanTitle(rs.getString("t")));
                 clusters.put(code, rs.getString("cl"));
+                if (rs.getBoolean("is_anchor")) {
+                    anchorCodes.add(code);
+                }
             });
             snap = new TaxonomySnapshot(
                     System.currentTimeMillis() + TAXONOMY_TTL_MS,
                     Collections.unmodifiableMap(titles),
-                    Collections.unmodifiableMap(clusters)
+                    Collections.unmodifiableMap(clusters),
+                    Collections.unmodifiableSet(anchorCodes)
             );
             this.taxonomyCache = snap;
             return snap;
@@ -668,7 +680,11 @@ public class CabinetAnalyticsService {
                 FROM collect.salon_competitor_edges l
                 JOIN app.platform_companies c ON c.id = l.target_company_id
                 WHERE l.source_company_id = ? AND c.is_active = TRUE
-                ORDER BY l.rank_order ASC
+                ORDER BY l.service_overlap_pct DESC NULLS LAST,
+                         l.shared_codes_count DESC NULLS LAST,
+                         l.distance_km ASC NULLS LAST,
+                         l.rank_order ASC,
+                         l.target_company_id ASC
                 LIMIT 20
                 """, (rs, i) -> {
             long tid = rs.getLong("id");
@@ -981,25 +997,17 @@ public class CabinetAnalyticsService {
                 if (selectedRows.size() >= limit) break;
             }
         } else {
-            // Pick best initial own services (those with actual matches first, up to tariff limit)
-            record ScoredOwn(RawSvc svc, int matchCnt) {}
-            List<ScoredOwn> scored = new ArrayList<>();
-            for (RawSvc own : ownSvcs) {
-                int mc = 0;
-                var ownCand = new ServiceNameMatcher.Candidate(own.id(), own.name(), own.category(), own.canonicalCode(), own.clusterCode(), own.midPrice());
-                for (long cid : compIds) {
-                    List<ServiceNameMatcher.Candidate> ccPool = own.canonicalCode() != null
-                            ? compCandsByCanonical.getOrDefault(cid, Map.of()).get(own.canonicalCode())
-                            : null;
-                    List<ServiceNameMatcher.Candidate> allPool = compAllCands.getOrDefault(cid, List.of());
-                    if (ServiceNameMatcher.findBestMatchWithFallback(ownCand, ccPool, allPool).isPresent()) mc++;
-                }
-                if (mc > 0) scored.add(new ScoredOwn(own, mc));
-            }
-            scored.sort(Comparator.comparingInt((ScoredOwn s) -> -s.matchCnt()).thenComparing(s -> s.svc().name()));
-            for (ScoredOwn s : scored) {
-                selectedRows.add(s.svc());
-                if (selectedRows.size() >= limit) break;
+            // Unified initial own services ranking: highest confirmed match coverage across competitors + diverse directions
+            List<ServiceNameMatcher.Candidate> ownCands = ownSvcs.stream()
+                    .map(o -> new ServiceNameMatcher.Candidate(o.id(), o.name(), o.category(), o.canonicalCode(), o.clusterCode(), o.midPrice()))
+                    .toList();
+            Set<String> anchorCodes = tax.anchorCodes();
+            List<ServiceNameMatcher.RankedService> ranked = ServiceNameMatcher.rankOwnServices(ownCands, compAllCands, anchorCodes);
+            List<ServiceNameMatcher.RankedService> top = ServiceNameMatcher.selectDiverseTopServices(ranked, limit);
+            for (ServiceNameMatcher.RankedService r : top) {
+                if (r.matchedCompsCount() <= 0) continue;
+                RawSvc svc = svcById.get(r.service().id());
+                if (svc != null) selectedRows.add(svc);
             }
         }
 
