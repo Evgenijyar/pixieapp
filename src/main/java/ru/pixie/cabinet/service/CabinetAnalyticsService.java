@@ -1000,6 +1000,11 @@ public class CabinetAnalyticsService {
         }
 
         // Build comparison table rows
+        Set<Long> manualConfiguredCompIds = new HashSet<>();
+        for (Map<Long, Long> mp : manualPairs.values()) {
+            manualConfiguredCompIds.addAll(mp.keySet());
+        }
+
         List<Map<String, Object>> comparisons = new ArrayList<>();
         List<Double> diffsPct = new ArrayList<>();
         Set<Long> addedIds = new HashSet<>();
@@ -1012,10 +1017,10 @@ public class CabinetAnalyticsService {
 
             for (long cid : compIds) {
                 RawSvc matched = null;
-                if (hasExplicitConfig) {
-                    Long compSid = manualForOwn.get(cid);
-                    if (compSid != null) matched = svcById.get(compSid);
-                } else {
+                Long compSid = manualForOwn.get(cid);
+                if (compSid != null) {
+                    matched = svcById.get(compSid);
+                } else if (shouldAutoMatchPricingCell(hasExplicitConfig, manualForOwn, manualConfiguredCompIds, cid)) {
                     List<RawSvc> pool = (own.canonicalCode() != null && compByCanonical.getOrDefault(cid, Map.of()).containsKey(own.canonicalCode()))
                             ? compByCanonical.get(cid).get(own.canonicalCode())
                             : compSvcsMap.getOrDefault(cid, List.of());
@@ -1618,6 +1623,32 @@ public class CabinetAnalyticsService {
         }
         evictWorkspace(workspaceId);
         return getServiceMatchingMatrix(workspaceId);
+    }
+
+    /**
+     * Determines whether a pricing table cell (own service x competitor) should fall back
+     * to automatic matching via {@link ServiceNameMatcher}.
+     * <ul>
+     *   <li>If the workspace has no explicit service rows, auto-match is always enabled.</li>
+     *   <li>If a manual pair exists for this (ownService, competitor), never override it.</li>
+     *   <li>If this own service has never been manually matched (e.g. selected in Mini App
+     *       without populating {@code saas.anchor_pairs}), auto-match all competitors.</li>
+     *   <li>If a competitor was newly added and has no manual pairs anywhere in the workspace,
+     *       auto-match for that new competitor without disturbing previously configured ones.</li>
+     *   <li>Otherwise (row has manual pairs AND competitor already participates in manual config,
+     *       meaning the user intentionally left this cell empty), keep it empty.</li>
+     * </ul>
+     */
+    public static boolean shouldAutoMatchPricingCell(
+            boolean hasExplicitConfig,
+            Map<Long, Long> manualForOwn,
+            Set<Long> manualConfiguredCompIds,
+            long compCompanyId
+    ) {
+        if (!hasExplicitConfig) return true;
+        if (manualForOwn != null && manualForOwn.containsKey(compCompanyId)) return false;
+        return (manualForOwn == null || manualForOwn.isEmpty())
+                || (manualConfiguredCompIds == null || !manualConfiguredCompIds.contains(compCompanyId));
     }
 
     private Map<Long, Map<Long, Long>> loadManualAnchorPairs(long workspaceId) {

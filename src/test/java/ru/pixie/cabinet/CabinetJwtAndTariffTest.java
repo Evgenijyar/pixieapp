@@ -132,4 +132,27 @@ class CabinetJwtAndTariffTest {
         assertNotNull(secret);
         assertTrue(secret.requiresSalonPick());
     }
+
+    @Test
+    void pricingAutoMatchFallbackHandlesMiniAppManualUnmatchAndNewCompetitor() {
+        // 1. After MiniApp onboarding: tracked_services populated (hasExplicitConfig=true), anchor_pairs empty
+        assertTrue(ru.pixie.cabinet.service.CabinetAnalyticsService.shouldAutoMatchPricingCell(
+                true, java.util.Map.of(), java.util.Set.of(), 198437L));
+
+        // 2. Row has manual pairs for comp A & B, and user intentionally left comp C empty (C already in manual config)
+        var manualForOwn = java.util.Map.of(198437L, 34090L, 200214L, 165089L);
+        var manualComps = java.util.Set.of(198437L, 200214L, 203768L);
+        assertFalse(ru.pixie.cabinet.service.CabinetAnalyticsService.shouldAutoMatchPricingCell(
+                true, manualForOwn, manualComps, 198437L));
+        assertFalse(ru.pixie.cabinet.service.CabinetAnalyticsService.shouldAutoMatchPricingCell(
+                true, manualForOwn, manualComps, 203768L));
+
+        // 3. Newly added competitor D (not in manualComps) gets auto-matched even on a manually edited row
+        assertTrue(ru.pixie.cabinet.service.CabinetAnalyticsService.shouldAutoMatchPricingCell(
+                true, manualForOwn, manualComps, 999999L));
+
+        // 4. Another row selected in MiniApp that has not been manually edited yet still auto-matches all competitors
+        assertTrue(ru.pixie.cabinet.service.CabinetAnalyticsService.shouldAutoMatchPricingCell(
+                true, java.util.Map.of(), manualComps, 203768L));
+    }
 }
