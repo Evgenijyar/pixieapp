@@ -25,11 +25,17 @@ public final class ServiceNameMatcher {
     private static final double MAX_PRICE_RATIO = 8.0;
 
     private static final Pattern NON_WORD = Pattern.compile("[^a-zа-я0-9/]+");
+    private static final Pattern LEGAL_DISCLAIMER_PARENS = Pattern.compile(
+            "\\([^)]*(?:окончательн[а-я]*\\s+выбор|не\\s+является\\s+окончательн|подробности\\s+у\\s+администратора|цена\\s+указана\\s+без\\s+скидки|на\\s+консультации)[^)]*\\)",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
+    );
+    private static final Pattern NUMERIC_PRICE_TOKEN = Pattern.compile("\\d{3,5}");
 
     private static final Set<String> STOP_WORDS = Set.of(
             "воск", "шугаринг", "сахар", "лазер", "лазерн", "эпиляция", "депиляция", "ваксинг",
             "нитью", "нить", "зона", "зоны", "женск", "мужск", "услуга", "процедура",
-            "мастер", "мастера", "топ", "top", "pro", "про", "vip", "вип", "expert", "эксперт",
+            "мастер", "мастера", "топ", "top", "pro", "про", "профи", "vip", "вип", "expert", "эксперт",
+            "basic", "базовый", "вк", "будни", "выходные", "руб", "рублей",
             "барбер", "barber", "стилист", "стилиста", "бренд", "старший", "ведущий", "основатель",
             "категория", "категории", "сети", "акция", "по", "на", "и", "в", "с", "для", "от", "до", "у", "из"
     );
@@ -79,7 +85,8 @@ public final class ServiceNameMatcher {
         COSM_METHODS.put("MICROCURRENTS", List.of("микроток", "фонофорез", "дарсонвал", "гальваник"));
         COSM_METHODS.put("CARBOXY", List.of("карбокси"));
         COSM_METHODS.put("BOTOX", List.of("ботокс", "диспорт", "ксеомин", "миотокс", "релатокс", "ботулакс", "гипергидроз", "ботулин"));
-        COSM_METHODS.put("BIOREV", List.of("биоревитал", "мезотерап", "коллаген", "коллост", "collost", "новокутан", "novacutan", "профайло", "profhilo", "мезовартон", "мезоксантин", "полинуклеотид", "экзосом", "плазмотерап", "prp"));
+        COSM_METHODS.put("PLASMA", List.of("плазм", "prp", "cortexil"));
+        COSM_METHODS.put("BIOREV", List.of("биоревитал", "мезотерап", "коллаген", "коллост", "collost", "новокутан", "novacutan", "профайло", "profhilo", "мезовартон", "мезоксантин", "полинуклеотид", "экзосом"));
         COSM_METHODS.put("FILLER", List.of("филлер", "контурн пластик", "увеличен губ", "аугментац", "stylage", "стилаж", "juvederm", "ювидерм", "belotero", "белотеро", "radiesse", "радиесс", "elravie", "neuramis", "нейрамис"));
         COSM_METHODS.put("LIPOLYTIC", List.of("липолитик", "липолитическ"));
         COSM_METHODS.put("REMOVAL", List.of("новообразован", "папиллом", "бородавк", "невус", "родинк", "кератом", "ксантелазм", "гигром"));
@@ -135,33 +142,45 @@ public final class ServiceNameMatcher {
         double ownPrice = own.price() == null ? 0.0 : own.price();
         boolean ownHoliday = isHolidaySurcharge(own.name());
 
-        Candidate best = null;
-        double bestScore = 0.0;
-        double bestPriceDiff = Double.MAX_VALUE;
+        Candidate bestRegular = null;
+        double bestRegularScore = 0.0;
+        double bestRegularPriceDiff = Double.MAX_VALUE;
+
+        Candidate bestHoliday = null;
+        double bestHolidayScore = 0.0;
+        double bestHolidayPriceDiff = Double.MAX_VALUE;
 
         for (Candidate c : candidates) {
             if (c == null || c.name() == null || c.name().isBlank()) continue;
             double sc = similarity(own, c);
             if (sc < MIN_MATCH_SCORE) continue;
 
-            // Penalize holiday surcharge duplicates (e.g. "31.12 Приоритетное бронирование времени")
-            // unless the own service is also a holiday slot
-            double effectiveScore = (!ownHoliday && isHolidaySurcharge(c.name())) ? Math.max(0.0, sc - 0.12) : sc;
-            if (effectiveScore < MIN_MATCH_SCORE) continue;
-
             double pDiff = (ownPrice > 0 && c.price() != null && c.price() > 0)
                     ? Math.abs(c.price() - ownPrice) / Math.max(ownPrice, c.price())
                     : 1.0;
 
-            if (best == null
-                    || effectiveScore > bestScore + 0.06
-                    || (Math.abs(effectiveScore - bestScore) <= 0.06 && pDiff < bestPriceDiff)) {
-                best = c;
-                bestScore = effectiveScore;
-                bestPriceDiff = pDiff;
+            boolean holidayCand = !ownHoliday && isHolidaySurcharge(c.name());
+            if (holidayCand) {
+                if (bestHoliday == null
+                        || sc > bestHolidayScore + 0.06
+                        || (Math.abs(sc - bestHolidayScore) <= 0.06 && pDiff < bestHolidayPriceDiff)) {
+                    bestHoliday = c;
+                    bestHolidayScore = sc;
+                    bestHolidayPriceDiff = pDiff;
+                }
+            } else {
+                if (bestRegular == null
+                        || sc > bestRegularScore + 0.06
+                        || (Math.abs(sc - bestRegularScore) <= 0.06 && pDiff < bestRegularPriceDiff)) {
+                    bestRegular = c;
+                    bestRegularScore = sc;
+                    bestRegularPriceDiff = pDiff;
+                }
             }
         }
-        return Optional.ofNullable(best);
+        // Always prefer a regular service over a holiday surcharge duplicate (e.g. "31.12 Приоритетное бронирование"),
+        // but still allow the holiday card if the competitor has NO regular version in the catalog.
+        return Optional.ofNullable(bestRegular != null ? bestRegular : bestHoliday);
     }
 
     /**
@@ -218,6 +237,12 @@ public final class ServiceNameMatcher {
         if (gA != null && gB != null && !gA.equals(gB)) {
             return 0.0;
         }
+        // In female-default verticals (EPIL, NAIL, BROW, LASH), an explicitly male service ("Мужской педикюр",
+        // "Мужская коррекция бровей") must NOT match an unmarked female-default service!
+        if (("EPIL".equals(cluster) || "NAIL".equals(cluster) || "BROW".equals(cluster) || "LASH".equals(cluster))
+                && ("M".equals(gA) != "M".equals(gB))) {
+            return 0.0;
+        }
 
         // Exact normalized name match (after safety guards above!)
         if (na.equals(nb)) {
@@ -237,6 +262,10 @@ public final class ServiceNameMatcher {
 
         // 1. EPILATION-SPECIFIC PIPELINE (preserved 100% intact for EPIL cluster!)
         if ("EPIL".equals(cluster)) {
+            // Guard: if one side is unclassified (clusterCode == null), reject obvious non-epilation body treatments
+            if (hasNonEpilBodyKeywords(rawA, a.category()) || hasNonEpilBodyKeywords(rawB, b.category())) {
+                return 0.0;
+            }
             return epilationSimilarity(rawA, rawB, na, nb);
         }
 
@@ -347,9 +376,12 @@ public final class ServiceNameMatcher {
             }
         } else if (zA.isEmpty() != zB.isEmpty()) {
             // If one explicitly targets a non-face body zone (legs, arms, belly, glutes, back, flanks, intimate)
-            // and the other doesn't specify it, do not match (e.g. RF body vs RF face)
+            // and the other doesn't specify it, do not match (e.g. RF body vs RF face) —
+            // EXCEPT generic "по телу" on lipolytics where competitor omits "по телу" (e.g. "Липолитик Lipo Lab 10ml")
             Set<String> nonEmpty = zA.isEmpty() ? zB : zA;
-            if (containsBodySpecificCosmZone(nonEmpty) && !isBareZoneName(zA.isEmpty() ? na : nb)) {
+            boolean lipolyticBodyDefault = mA.contains("LIPOLYTIC") && mB.contains("LIPOLYTIC")
+                    && nonEmpty.size() == 1 && nonEmpty.contains("BODY");
+            if (!lipolyticBodyDefault && containsBodySpecificCosmZone(nonEmpty) && !isBareZoneName(zA.isEmpty() ? na : nb)) {
                 return 0.0;
             }
         }
@@ -461,20 +493,21 @@ public final class ServiceNameMatcher {
         boolean repairB = nb.contains("ремонт") || nb.contains("трещин");
         if (repairA != repairB) return 0.0;
 
-        boolean pureRemovalA = na.contains("снят") && !na.contains("маникюр") && !na.contains("педикюр") && !na.contains("покрыт") && !rawA.contains("+");
-        boolean pureRemovalB = nb.contains("снят") && !nb.contains("маникюр") && !nb.contains("педикюр") && !nb.contains("покрыт") && !rawB.contains("+");
+        // Note: "снятие покрытия" / "снятие чужого покрытия" IS pure removal (not applying new polish!)
+        boolean pureRemovalA = na.contains("снят") && !na.contains("маникюр") && !na.contains("педикюр") && !na.contains("педекюр") && !rawA.contains("+");
+        boolean pureRemovalB = nb.contains("снят") && !nb.contains("маникюр") && !nb.contains("педикюр") && !nb.contains("педекюр") && !rawB.contains("+");
         if (pureRemovalA != pureRemovalB) return 0.0;
 
         // Standalone polish/coating must not match full manicure/pedicure + coating combo
-        boolean purePolishA = na.contains("покрыт") && !na.contains("маникюр") && !na.contains("педикюр") && !na.contains("педекюр") && !rawA.contains("+");
-        boolean purePolishB = nb.contains("покрыт") && !nb.contains("маникюр") && !nb.contains("педикюр") && !nb.contains("педекюр") && !rawB.contains("+");
+        boolean purePolishA = na.contains("покрыт") && !pureRemovalA && !na.contains("маникюр") && !na.contains("педикюр") && !na.contains("педекюр") && !rawA.contains("+");
+        boolean purePolishB = nb.contains("покрыт") && !pureRemovalB && !nb.contains("маникюр") && !nb.contains("педикюр") && !nb.contains("педекюр") && !rawB.contains("+");
         if (purePolishA != purePolishB) return 0.0;
 
-        // "без покрытия" must not match "с покрытием" / "гель-лак"
+        // "без покрытия" must not match "с покрытием" / "гель-лак" / "наращивание" / "японский"
         boolean noCoatA = na.contains("без покрыт");
-        boolean withCoatA = na.contains("с покрыт") || na.contains("гель лак") || na.contains("шеллак");
+        boolean withCoatA = na.contains("с покрыт") || na.contains("гель лак") || na.contains("шеллак") || na.contains("цветн покрыт") || na.contains("наращ") || na.contains("японск");
         boolean noCoatB = nb.contains("без покрыт");
-        boolean withCoatB = nb.contains("с покрыт") || nb.contains("гель лак") || nb.contains("шеллак");
+        boolean withCoatB = nb.contains("с покрыт") || nb.contains("гель лак") || nb.contains("шеллак") || nb.contains("цветн покрыт") || nb.contains("наращ") || nb.contains("японск");
         if ((noCoatA && withCoatB) || (noCoatB && withCoatA)) return 0.0;
 
         // Smart foot treatment vs toes-only treatment
@@ -484,52 +517,86 @@ public final class ServiceNameMatcher {
         boolean toesB = nb.contains("пальц") && !nb.contains("стоп");
         if ((soleA && toesB) || (toesA && soleB)) return 0.0;
 
-        return generalSimilarity(na, nb);
+        String sa = na;
+        String sb = nb;
+        if (pureRemovalA && pureRemovalB) {
+            sa = sa.replaceAll("чужого|чужое|без маникюра|без педикюра", "").replaceAll("гель лак[а-я]*|гел[а-я]*|лак[а-я]*", "покрытия").replaceAll("\\s+", " ").trim();
+            sb = sb.replaceAll("чужого|чужое|без маникюра|без педикюра", "").replaceAll("гель лак[а-я]*|гел[а-я]*|лак[а-я]*", "покрытия").replaceAll("\\s+", " ").trim();
+        } else if (noCoatA || noCoatB) {
+            // "Маникюр женский без покрытия" matches clean "Маникюр" (neither has coating!)
+            sa = sa.replace("без покрытия", "").replace("женский", "").replace("женская", "").replaceAll("\\s+", " ").trim();
+            sb = sb.replace("без покрытия", "").replace("женский", "").replace("женская", "").replaceAll("\\s+", " ").trim();
+        }
+
+        return generalSimilarity(sa, sb);
     }
 
     // =========================================================================
     // 5. BROWS / LASHES (lamination == long-term styling, lower != upper, lami != extension)
     // =========================================================================
     private static double browLashSimilarity(String rawA, String rawB, String na, String nb) {
-        // Lower lashes must NOT match upper/regular lashes
-        boolean lowerA = na.contains("нижн");
-        boolean lowerB = nb.contains("нижн");
-        if (lowerA != lowerB) return 0.0;
+        // Lash row zone: UPPER_DEFAULT vs LOWER_ONLY vs BOTH (верх+низ / верхние+нижние)
+        String zoneA = extractLashRowZone(na);
+        String zoneB = extractLashRowZone(nb);
+        if (!zoneA.equals(zoneB)) return 0.0;
 
-        // Lamination vs extension vs removal must NOT cross-match
-        boolean extA = na.contains("наращ");
-        boolean extB = nb.contains("наращ");
+        // Lamination vs correction vs full extension vs removal must NOT cross-match
         boolean remA = na.contains("снят");
         boolean remB = nb.contains("снят");
+        boolean corrA = na.contains("коррекц");
+        boolean corrB = nb.contains("коррекц");
         boolean lamiA = na.contains("ламин") || na.contains("долговремен") || na.contains("укладк");
         boolean lamiB = nb.contains("ламин") || nb.contains("долговремен") || nb.contains("укладк");
+        // Note: "Коррекция классика (после наращивания)" is a CORRECTION, not a full extension!
+        boolean extA = na.contains("наращ") && !corrA && !remA;
+        boolean extB = nb.contains("наращ") && !corrB && !remB;
 
         if (remA != remB) return 0.0;
-        if (extA != extB) return 0.0;
         if (lamiA != lamiB) return 0.0;
+        // Correction (e.g. "Коррекция классика") must NOT match non-correction ("Led классика", "Наращивание классика"),
+        // except brow lamination complexes which naturally combine correction + lamination ("ДУ + коррекция").
+        if (!lamiA && (corrA != corrB)) return 0.0;
 
-        // Lash extension: correction != full extension, and distinct volumes (classic vs 2D vs 3D vs 4D/5D) must not mix
-        if (extA) {
-            boolean corrA = na.contains("коррекц");
-            boolean corrB = nb.contains("коррекц");
-            if (corrA != corrB) return 0.0;
-            String vA = extractLashVolume(na);
-            String vB = extractLashVolume(nb);
-            if (vA != null && vB != null && !vA.equals(vB)) return 0.0;
+        // Distinct lash volumes & corners (1D/classic vs 1.5D vs 2D vs 3D vs 4D/5D vs corners) must NEVER mix,
+        // even when short names like "Led 1.5д", "1D LED", "Led уголки" omit the word "наращивание"!
+        String vA = extractLashVolume(na);
+        String vB = extractLashVolume(nb);
+        if (vA != null && vB != null && !vA.equals(vB)) return 0.0;
+        if ((vA != null || vB != null) && (extA != extB)) {
+            // Allow "Led 1.5д" (ext=false) to match "Наращивание 1.5D" (ext=true) ONLY when volumes align
+            if (vA == null || vB == null || !vA.equals(vB)) return 0.0;
+        } else if (extA != extB && !corrA && !corrB) {
+            return 0.0;
         }
 
-        String sa = na.replaceAll("долговременн[а-я]*\\s+укладк[а-я]*", "ламинирование");
-        String sb = nb.replaceAll("долговременн[а-я]*\\s+укладк[а-я]*", "ламинирование");
-        return generalSimilarity(sa, sb);
+        String sa = na.replaceAll("долговременн[а-я]*\\s+укладк[а-я]*", "ламинирование")
+                .replaceAll("верхние\\s+нижние|верх\\s+низ", "верх низ")
+                .replaceAll("промежуточн[а-я]*\\s+", "")
+                .replaceAll("после наращивания|если ресницам|носки", "");
+        String sb = nb.replaceAll("долговременн[а-я]*\\s+укладк[а-я]*", "ламинирование")
+                .replaceAll("верхние\\s+нижние|верх\\s+низ", "верх низ")
+                .replaceAll("промежуточн[а-я]*\\s+", "")
+                .replaceAll("после наращивания|если ресницам|носки", "");
+        return generalSimilarity(sa.replaceAll("\\s+", " ").trim(), sb.replaceAll("\\s+", " ").trim());
+    }
+
+    private static String extractLashRowZone(String norm) {
+        String p = " " + norm + " ";
+        boolean hasLower = p.contains(" нижн") || p.contains(" низ ");
+        boolean hasUpper = p.contains(" верх");
+        if (hasLower && hasUpper) return "BOTH";
+        if (hasLower) return "LOWER";
+        return "UPPER";
     }
 
     private static String extractLashVolume(String norm) {
         String p = " " + norm + " ";
+        if (p.contains(" уголк")) return "CORNERS";
+        if (p.contains(" 1 5d") || p.contains(" 1 5д") || p.contains(" 1 5 ") || p.contains(" полутор")) return "1.5D";
         if (p.contains(" классик") || p.contains(" 1d ") || p.contains(" 1д ")) return "1D";
-        if (p.contains(" 1 5d") || p.contains(" 1 5д") || p.contains(" полутор")) return "1.5D";
         if (p.contains(" 2d ") || p.contains(" 2д ") || p.contains(" двойн")) return "2D";
         if (p.contains(" 3d ") || p.contains(" 3д ") || p.contains(" тройн")) return "3D";
-        if (p.contains(" 4d ") || p.contains(" 4д ") || p.contains(" 5d ") || p.contains(" 5д ") || p.contains(" голливуд") || p.contains(" мега")) return "4D+";
+        if (p.contains(" 4d ") || p.contains(" 4д ") || p.contains(" 5d ") || p.contains(" 5д ") || p.contains(" 6 8d") || p.contains(" голливуд") || p.contains(" мега")) return "4D+";
         return null;
     }
 
@@ -542,7 +609,33 @@ public final class ServiceNameMatcher {
         if (tA != null && tB != null && !tA.equals(tB)) {
             return 0.0;
         }
-        return generalSimilarity(na, nb);
+        // Separate boys vs girls in kids hair services
+        boolean boyA = na.contains("мальчик") || na.contains("юнош");
+        boolean girlA = na.contains("девочк");
+        boolean boyB = nb.contains("мальчик") || nb.contains("юнош");
+        boolean girlB = nb.contains("девочк");
+        if ((boyA && !girlA && girlB && !boyB) || (girlA && !boyA && boyB && !girlB)) {
+            return 0.0;
+        }
+        String sa = normalizeHairText(na);
+        String sb = normalizeHairText(nb);
+        return generalSimilarity(sa, sb);
+    }
+
+    private static String normalizeHairText(String norm) {
+        String s = norm
+                .replaceAll("юнош[а-я]*", "мальчики")
+                .replaceAll("тотал блонд|блондирован[а-я]*", "блондирование")
+                .replaceAll("объемн[а-я]* локон[а-я]*|голливудск[а-я]* волн[а-я]*", "локоны")
+                .replaceAll("с применением горячего инструмента|горячий инструмент", "")
+                .replaceAll("тонирован[а-я]* седин[а-я]*", "тонирование мужское")
+                .replaceAll("с краской", "")
+                .replaceAll("одень длинн", "очень длинн");
+        // Bangs: "оформление челки" == "стрижка челки" ONLY when not bundled with full wash+styling
+        if (s.contains("челк") && !s.contains("мыть") && !s.contains("укладк")) {
+            s = s.replaceAll("оформлен[а-я]*|коррекц[а-я]*", "стрижка");
+        }
+        return s.replaceAll("\\s+", " ").trim();
     }
 
     private static String extractHairTechnique(String norm) {
@@ -550,8 +643,10 @@ public final class ServiceNameMatcher {
         if (norm.contains("тониров") || norm.contains("камуфляж")) return "TONING";
         if (norm.contains("airtouch") || norm.contains("эйртач") || norm.contains("аиртач")) return "AIRTOUCH";
         if (norm.contains("шатуш") || norm.contains("балаяж") || norm.contains("омбре")) return "BALAYAGE";
-        if (norm.contains("тотал блонд") || norm.contains("обесцвеч") || norm.contains("осветлен")) return "BLOND";
+        if (norm.contains("тотал блонд") || norm.contains("total blond") || norm.contains("блондиров") || norm.contains("обесцвеч") || norm.contains("осветлен")) return "BLOND";
         if (norm.contains("ботокс") || norm.contains("кератин") || norm.contains("нанопласт")) return "RECONSTRUCT";
+        if (norm.contains("полировк")) return "POLISH";
+        if (norm.contains("подравниван")) return "TRIM";
         if (norm.contains("челк") || norm.contains("чёлка")) return "BANGS";
         return null;
     }
@@ -560,6 +655,11 @@ public final class ServiceNameMatcher {
     // Helpers: cluster, format, gender, synonyms, zones
     // =========================================================================
     private static String effectiveCluster(Candidate c) {
+        // Guard against DB misclassifying lash extensions in "РЕСНИЦЫ" category as NAIL_*
+        String catLow = c.category() == null ? "" : c.category().toLowerCase(Locale.ROOT);
+        if (catLow.contains("ресниц") && !catLow.contains("ногт") && !catLow.contains("маникюр") && !catLow.contains("педикюр")) {
+            return "LASH";
+        }
         if (c.clusterCode() != null && !c.clusterCode().isBlank() && !"OTHER".equalsIgnoreCase(c.clusterCode())) {
             return c.clusterCode().toUpperCase(Locale.ROOT);
         }
@@ -760,6 +860,8 @@ public final class ServiceNameMatcher {
                 .replaceAll("\\bрф\\b", "rf")
                 .replaceAll("\\bсмас\\b", "smas")
                 .replaceAll("\\bуз\\b", "ультразвуковая")
+                .replaceAll("\\bединиц[а-я]*\\b", "ед")
+                .replaceAll("плазмотерап[а-я]*|плазмолифт[а-я]*", "плазма")
                 .replaceAll("мануальн[а-я]*|ручн[а-я]*", "механическая")
                 .replaceAll("многоигольчат[а-я]*|игольчат[а-я]*", "микроигольчатый")
                 .replaceAll("коллагеностимуляц[а-я]*", "коллагенотерапия")
@@ -814,12 +916,22 @@ public final class ServiceNameMatcher {
         return (raw != null && raw.contains("+")) || norm.contains("комплекс") || norm.contains("сет");
     }
 
+    private static boolean hasNonEpilBodyKeywords(String name, String category) {
+        String joined = (normalizeText(name) + " " + normalizeText(category)).trim();
+        if (joined.isEmpty()) return false;
+        return joined.contains("кавитац") || joined.contains("массаж") || joined.contains("обертыван")
+                || joined.contains("прессотерап") || joined.contains("эндосфер") || joined.contains("lpg")
+                || joined.contains("рф лифтинг") || joined.contains("rf лифтинг") || joined.contains("rf массаж");
+    }
+
     private static int extractComplexTier(String raw, String norm) {
         if (!isComplex(raw, norm)) return 0;
-        String padded = " " + norm + " ";
-        if (padded.contains(" s ") || padded.contains(" мини") || padded.contains(" 1 ") || norm.endsWith(" 1") || norm.endsWith(" s")) return 1;
-        if (padded.contains(" m ") || padded.contains(" стандарт") || padded.contains(" 2 ") || norm.endsWith(" 2") || norm.endsWith(" m")) return 2;
-        if (padded.contains(" l ") || padded.contains(" xl ") || padded.contains(" макси") || padded.contains(" 3 ") || norm.endsWith(" 3") || norm.endsWith(" l")) return 3;
+        // Strip zone count like "1 зона" / "2 зоны" / "3 зоны" so it is NEVER confused with Complex Tier 1/2/3!
+        String cleaned = norm.replaceAll("\\b[1-3]\\s+зон[а-я]*\\b", " ");
+        String padded = " " + cleaned + " ";
+        if (padded.contains(" s ") || padded.contains(" мини") || padded.contains(" 1 ") || cleaned.endsWith(" 1") || cleaned.endsWith(" s")) return 1;
+        if (padded.contains(" m ") || padded.contains(" стандарт") || padded.contains(" 2 ") || cleaned.endsWith(" 2") || cleaned.endsWith(" m")) return 2;
+        if (padded.contains(" l ") || padded.contains(" xl ") || padded.contains(" макси") || padded.contains(" 3 ") || cleaned.endsWith(" 3") || cleaned.endsWith(" l")) return 3;
         return 0;
     }
 
@@ -831,7 +943,8 @@ public final class ServiceNameMatcher {
 
     private static String normalizeText(String raw) {
         if (raw == null) return "";
-        String s = raw.toLowerCase(Locale.ROOT)
+        String s = LEGAL_DISCLAIMER_PARENS.matcher(raw).replaceAll(" ");
+        s = s.toLowerCase(Locale.ROOT)
                 .replace('ё', 'е')
                 .replace("логт", "локт")
                 .replace("бикинии", "бикини");
@@ -839,11 +952,17 @@ public final class ServiceNameMatcher {
         return s.replaceAll("\\s+", " ");
     }
 
+    private static boolean isNoiseToken(String tok) {
+        if (tok.length() < 2) return true;
+        if (STOP_WORDS.contains(tok)) return true;
+        // Drop embedded price/year tokens like "2000", "4700", "600", "2027"
+        return NUMERIC_PRICE_TOKEN.matcher(tok).matches();
+    }
+
     private static String stripStopWords(String norm) {
         StringBuilder sb = new StringBuilder();
         for (String tok : norm.split(" ")) {
-            if (tok.length() < 2) continue;
-            if (STOP_WORDS.contains(tok)) continue;
+            if (isNoiseToken(tok)) continue;
             if (!sb.isEmpty()) sb.append(' ');
             sb.append(tok);
         }
@@ -878,8 +997,7 @@ public final class ServiceNameMatcher {
     private static List<String> meaningfulTokens(String norm) {
         List<String> out = new ArrayList<>();
         for (String tok : norm.split(" ")) {
-            if (tok.length() < 2) continue;
-            if (STOP_WORDS.contains(tok)) continue;
+            if (isNoiseToken(tok)) continue;
             out.add(tok);
         }
         return out;

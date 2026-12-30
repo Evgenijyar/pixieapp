@@ -263,5 +263,94 @@ class CabinetJwtAndTariffTest {
         var hairHigh = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
                 307, "Мелирование", "Окрашивание", "HAIR_COLOR_COMPLEX", "HAIR", 8000.0);
         assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(hairTone, java.util.List.of(hairHigh)).isEmpty());
+
+        // 13. Legal disclaimers in parens must not break matching ("Диспорт 1 единица" <-> "Диспорт, 1 ед. (Окончательный выбор...)")
+        var dysOwn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                401, "Диспорт 1 единица", "Ботулинотерапия", "COSM_BOTULINUM", "COSM", 120.0);
+        var dysLegal = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                402, "Диспорт, 1 ед. (Окончательный выбор препарата происходит на консультации. В связи с чем указанная стоимость не является окончательной.)",
+                "Ботулинотерапия", "COSM_BOTULINUM", "COSM", 130.0);
+        assertEquals(402L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(dysOwn, java.util.List.of(dysLegal)).orElseThrow().id());
+
+        // 14. Plasmotherapy matches "Плазма лица", NOT collagen/biorev
+        var plasmaOwn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                403, "Плазмотерапия", "Аппаратные процедуры", "COSM_BIOREVITALIZATION", "COSM", 4500.0);
+        var collagen = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                404, "Коллагенотерапия Нития (Nithya)", "КОЛЛАГЕН", "COSM_BIOREVITALIZATION", "COSM", 18000.0);
+        var plasmaFace = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                405, "Плазма лица (1 пробирка)", "КРД ПЛАЗМОТЕРАПИЯ", "COSM_BIOREVITALIZATION", "COSM", 6000.0);
+        assertEquals(405L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(plasmaOwn, java.util.List.of(collagen, plasmaFace)).orElseThrow().id());
+
+        // 15. Nail removal: "Снятие чужого покрытия" matches "Снятие гель-лака"
+        var remOwn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                406, "Снятие чужого покрытия", "ПЕДИКЮР", "NAIL_REMOVAL", "NAIL", 300.0);
+        var remComp = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                407, "Снятие гель-лака", "Доп услуги", "NAIL_REMOVAL", "NAIL", 200.0);
+        assertEquals(407L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(remOwn, java.util.List.of(remComp)).orElseThrow().id());
+
+        // 16. Nail clean manicure with embedded price ("Профи маникюр женский без покрытия 2000" <-> "Маникюр")
+        var cleanManOwn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                408, "Профи маникюр женский без покрытия 2000", "Маникюр", "NAIL_MANICURE_CLEAN", "NAIL", 2000.0);
+        var cleanManComp = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                409, "Маникюр", "Маникюр", "NAIL_MANICURE_CLEAN", "NAIL", 1700.0);
+        var coatedManComp = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                410, "Маникюр с покрытием от Мастера (будни)", "Маникюр", "NAIL_MANICURE_GEL", "NAIL", 1800.0);
+        assertEquals(409L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(cleanManOwn, java.util.List.of(coatedManComp, cleanManComp)).orElseThrow().id());
+
+        // 17. Lashes: "верх+низ" <-> "верхние+нижние", and correction after extension <-> intermediate correction
+        var tintBothOwn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                411, "Окрашивание ресниц верх+низ", "Доп", "LASH_TINTING", "LASH", 500.0);
+        var tintBothComp = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                412, "Окрашивание ресниц верхние+нижние", "Доп", "LASH_TINTING", "LASH", 500.0);
+        assertEquals(412L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(tintBothOwn, java.util.List.of(tintBothComp)).orElseThrow().id());
+
+        var corrOwn = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                413, "Коррекция классика (до 14 дней после наращивания)", "VIP", "LASH_EXT_CORRECTION", "LASH", 2650.0);
+        var corrComp = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                414, "Промежуточная коррекция классика - если ресницам до 14 дней", "Ресницы", "LASH_EXT_CORRECTION", "LASH", 1750.0);
+        var fullExt = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                415, "Наращивание Классика", "VIP", "LASH_EXT_CLASSIC", "LASH", 2750.0);
+        assertEquals(414L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(corrOwn, java.util.List.of(fullExt, corrComp)).orElseThrow().id());
+
+        // 18. Holiday card "31.12" loses to regular service when regular exists, but works as fallback when alone
+        var buzz = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                416, "Стрижка машинкой TOP BARBER", "Стрижки", "BARBER_BUZZ_CUT", "BARBER", 1300.0);
+        var holBuzz = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                417, "(Мужская стрижка под машинку ТОП БАРБЕР) 31.12 Приоритетное бронирование времени", "СТРИЖКА", "BARBER_BUZZ_CUT", "BARBER", 2175.0);
+        var regBuzz = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                418, "Мужская стрижка под машинку БАРБЕР", "СТРИЖКА", "BARBER_BUZZ_CUT", "BARBER", 1200.0);
+        assertEquals(418L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(buzz, java.util.List.of(holBuzz, regBuzz)).orElseThrow().id());
+        assertEquals(417L, ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(buzz, java.util.List.of(holBuzz)).orElseThrow().id());
+
+        // 19. Epilation complex tier "1" must NEVER match unclassified cavitation/RF-massage "(1 зона)"
+        var epilC1 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                501, "ЛЭ Комплекс №1", "Лазерная эпиляция Комплексы", "EPIL_LASER_COMPLEX", "EPIL", 3400.0);
+        var cavit = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                502, "Кавитация + вакуумный RF-массаж (1 зона)", "Коррекция фигуры", null, null, 1890.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(epilC1, java.util.List.of(cavit)).isEmpty());
+
+        // 20. Short lash names ("Led 1.5д", "Led уголки") must NOT match "1D LED" or "Коррекция классика"
+        var led15 = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                503, "Led 1.5д", "Led наращивание", "LASH_EXT_VOLUME", "LASH", 2200.0);
+        var led1d = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                504, "1D LED", "Led наращивание", "LASH_EXT_CLASSIC", "LASH", 3000.0);
+        var ledCorners = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                505, "Led уголки", "Led наращивание", "LASH_EXT_CORNERS", "LASH", 2000.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(led15, java.util.List.of(led1d)).isEmpty());
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(ledCorners, java.util.List.of(led1d)).isEmpty());
+
+        // 21. Hair: "Total blonde" (Latin) != "Тонирование волос", "Полировка волос" != "Подравнивание волос"
+        var totalBlondLat = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                506, "Окрашивание Total blonde на короткую длину волос", "Окрашивание", "HAIR_COLOR_COMPLEX", "HAIR", 6000.0);
+        var toningShort = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                507, "Тонирование волос - короткие", "Окрашивание", "HAIR_COLOR_SINGLE", "HAIR", 4000.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(totalBlondLat, java.util.List.of(toningShort)).isEmpty());
+
+        // 22. Female-default verticals (BROW/NAIL/EPIL): male-explicit must NOT match unmarked female-default
+        var browSet = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                508, "BROW SET 3: осветление бровей + тонирование + коррекция", "Брови", "BROW_LIGHTENING", "BROW", 5000.0);
+        var maleBrow = new ru.pixie.cabinet.service.ServiceNameMatcher.Candidate(
+                509, "Мужская коррекция бровей", "Брови", "BROW_MEN", "BROW", 1150.0);
+        assertTrue(ru.pixie.cabinet.service.ServiceNameMatcher.findBestMatch(browSet, java.util.List.of(maleBrow)).isEmpty());
     }
 }
