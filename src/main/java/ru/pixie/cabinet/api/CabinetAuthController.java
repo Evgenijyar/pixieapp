@@ -111,19 +111,20 @@ public class CabinetAuthController {
         response.setContentType("text/html;charset=UTF-8");
         response.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
         response.setHeader("Pragma", "no-cache");
-        response.setHeader("Referrer-Policy", "no-referrer");
+        // same-origin preserves the Origin header on same-origin form POST (no-referrer causes Chrome to send Origin: null -> 403 CSRF)
+        response.setHeader("Referrer-Policy", "same-origin");
         String html = """
                 <!DOCTYPE html>
-                <html lang="ru"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+                <html lang="ru"><head><meta charset="utf-8"><meta name="referrer" content="same-origin">
                 <title>Вход в Пикси...</title></head>
                 <body style="font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#0f172a;color:#e2e8f0">
                 <form id="mf" method="POST" action="%s/auth/magic">
                   <input type="hidden" name="token" value="%s">
                   <noscript><button type="submit" style="padding:12px 24px;font-size:16px;border-radius:10px;border:none;background:#6366f1;color:#fff;cursor:pointer">Войти в личный кабинет Пикси</button></noscript>
                 </form>
-                <script>document.getElementById('mf').submit();</script>
+                <script>try{if(window.history&&history.replaceState){history.replaceState(null,'','%s/auth/magic');}}catch(_){}document.getElementById('mf').submit();</script>
                 </body></html>
-                """.formatted(ctx, token);
+                """.formatted(ctx, token, ctx);
         response.getWriter().write(html);
     }
 
@@ -138,7 +139,7 @@ public class CabinetAuthController {
     ) throws IOException {
         String ctx = request.getContextPath() == null ? "" : request.getContextPath();
         response.setHeader("Cache-Control", "no-store");
-        response.setHeader("Referrer-Policy", "no-referrer");
+        response.setHeader("Referrer-Policy", "same-origin");
         Optional<CabinetPrincipal> opt = (token != null && !token.isBlank())
                 ? sessionService.consumeMagicLinkAtomic(token)
                 : Optional.empty();

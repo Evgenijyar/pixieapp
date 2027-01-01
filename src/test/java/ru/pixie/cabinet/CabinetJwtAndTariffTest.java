@@ -106,6 +106,48 @@ class CabinetJwtAndTariffTest {
     }
 
     @Test
+    void magicLinkAutoPostUsesSameOriginPolicyAndFilterRejectsNullOrCrossOrigin() throws Exception {
+        var controller = new ru.pixie.cabinet.api.CabinetAuthController(
+                null, null, null, false, false, false, "", "", "", "", "");
+        var getReq = new org.springframework.mock.web.MockHttpServletRequest("GET", "/app/auth/magic");
+        getReq.setContextPath("/app");
+        var getRes = new org.springframework.mock.web.MockHttpServletResponse();
+        controller.renderMagicLinkAutoPost("abcDEF_123-xyz", getReq, getRes);
+
+        assertEquals(200, getRes.getStatus());
+        assertEquals("same-origin", getRes.getHeader("Referrer-Policy"));
+        String body = getRes.getContentAsString();
+        assertTrue(body.contains("<meta name=\"referrer\" content=\"same-origin\">"));
+        assertFalse(body.contains("no-referrer"));
+
+        var svc = new CabinetJwtService("0123456789abcdef0123456789abcdef", 24);
+        var filter = new ru.pixie.cabinet.security.CabinetJwtFilter(svc, null, false);
+
+        // Null origin must still be blocked by CSRF defense
+        var nullOriginReq = new org.springframework.mock.web.MockHttpServletRequest("POST", "/app/auth/magic");
+        nullOriginReq.setContextPath("/app");
+        nullOriginReq.setScheme("https");
+        nullOriginReq.setServerName("pixie.abs7.ru");
+        nullOriginReq.setServerPort(443);
+        nullOriginReq.addHeader("Origin", "null");
+        var nullOriginRes = new org.springframework.mock.web.MockHttpServletResponse();
+        filter.doFilter(nullOriginReq, nullOriginRes, new org.springframework.mock.web.MockFilterChain());
+        assertEquals(403, nullOriginRes.getStatus());
+
+        // Same-origin POST from pixie.abs7.ru must pass through to consumeMagicLink
+        var validReq = new org.springframework.mock.web.MockHttpServletRequest("POST", "/app/auth/magic");
+        validReq.setContextPath("/app");
+        validReq.setScheme("https");
+        validReq.setServerName("pixie.abs7.ru");
+        validReq.setServerPort(443);
+        validReq.addHeader("Origin", "https://pixie.abs7.ru");
+        var validRes = new org.springframework.mock.web.MockHttpServletResponse();
+        var passed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        filter.doFilter(validReq, validRes, (req, res) -> passed.set(true));
+        assertTrue(passed.get());
+    }
+
+    @Test
     void pricingAutoMatchFallbackHandlesMiniAppManualUnmatchAndNewCompetitor() {
         // 1. After MiniApp onboarding: tracked_services populated (hasExplicitConfig=true), anchor_pairs empty
         assertTrue(ru.pixie.cabinet.service.CabinetAnalyticsService.shouldAutoMatchPricingCell(
